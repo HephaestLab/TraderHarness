@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import threading
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -37,6 +37,12 @@ class RunConfig:
     entity_mask_seed: int = 0
     entity_mask_style: str = "opaque"
     replay_path: Path | None = None
+    codex_model: str | None = None
+    codex_reasoning_effort: str | None = None
+    codex_models: dict[str, dict[str, str]] | None = None
+    max_decision_calls: int = 1000
+    security_resolution_policy: str | None = None
+    phase_input_policy: str | None = None
 
 
 class BacktestRunner:
@@ -52,6 +58,7 @@ class BacktestRunner:
         self._result_path = None
         self._replay_player = None
         self._replay_bundle_player = None
+        self._execution_policy_cache = None
         from traderharness.results import generate_result_filename
 
         self._result_filename = generate_result_filename()
@@ -134,15 +141,17 @@ class BacktestRunner:
         from traderharness.run_results import build_result_document
 
         initial_cash = Decimal(str(self._config.initial_cash))
+        persisted_config = self._persisted_config()
         benchmark = load_csi300_curve(
             self._config.start_date,
             self._config.end_date,
             initial_cash,
+            contract_version=persisted_config["metrics_contract_version"],
         )
         document = build_result_document(
             result,
             initial_cash=initial_cash,
-            config=self._persisted_config(),
+            config=persisted_config,
             benchmark_curve=benchmark,
             entity_masker=engine._entity_masker,
         )
@@ -163,6 +172,7 @@ class BacktestRunner:
 
         agent_configs = self._config.agents or [{"id": "default", "name": "Default Agent"}]
         replay_path = self._config.replay_path
+        policies = self._execution_policies()
 
         replay_player: ReplayPlayer | None = None
         bundle_player: ScopedReplayPlayer | None = None
@@ -221,6 +231,7 @@ class BacktestRunner:
                 max_window_iterations=cfg.get("max_window_iterations", 3),
                 require_structured_plan=cfg.get("require_structured_plan", False),
                 require_decision_card=cfg.get("require_decision_card", False),
+                decision_card_profile=cfg.get("decision_card_profile", "narrative"),
                 require_phase_completion=cfg.get("require_phase_completion", False),
                 minimum_holding_days=cfg.get("minimum_holding_days", 0),
                 research_interval_days=cfg.get("research_interval_days", 0),
@@ -233,17 +244,46 @@ class BacktestRunner:
                 event_bus=self._feed.event_bus,
                 mask_dates=self._config.mask_dates,
                 prompt_contract_version=prompt_contract_version,
+                persistent_memory=cfg.get("persistent_memory", False),
+                strategy_spec=cfg.get("strategy_spec"),
+                **policies,
             )
             agents.append(agent)
 
         return agents
 
     def _persisted_config(self) -> dict[str, Any]:
+        from traderharness.tools.contracts import CURRENT_TOOL_CONTRACT_VERSION
+
+        agent_configs = self._config.agents or []
+        metrics_contract = 2
+        prompt_contract = CURRENT_TOOL_CONTRACT_VERSION
+        if self._config.replay_path is not None:
+            path = self._config.replay_path
+            if path.is_dir():
+                from traderharness.trajectory.bundle import ReplayBundleManifest
+
+                manifest = ReplayBundleManifest.load(path / "manifest.json")
+                metrics_contract = manifest.metrics_contract_version
+                prompt_contract = manifest.prompt_contract_version
+            else:
+                from traderharness.trajectory.replay import ReplayPlayer
+
+                player = ReplayPlayer(path)
+                metrics_contract = player.metrics_contract_version
+                prompt_contract = player.prompt_contract_version
         config = {
+            "metrics_contract_version": metrics_contract,
+            "prompt_contract_version": prompt_contract,
+            "fee_model": "legacy_fixed_stamp_0.001"
+            if prompt_contract in {"v1", "v2", "v3", "v4", "v5", "v6", "v7"}
+            else "a_share_stamp_schedule_2023",
+            "benchmark_basis": "pre_period_close" if metrics_contract == 2 else "first_period_close",
             "start_date": str(self._config.start_date),
             "end_date": str(self._config.end_date),
             "initial_cash": self._config.initial_cash,
-            "agents": [config.get("id") for config in (self._config.agents or [])],
+            "agents": [config.get("id") for config in agent_configs],
+            "agent_cards": {str(agent.get("id")): dict(agent) for agent in agent_configs if agent.get("id")},
             "mask_dates": self._config.mask_dates,
             "mask_entities": self._config.mask_entities,
             "entity_mask_seed": self._config.entity_mask_seed,
@@ -265,7 +305,33 @@ class BacktestRunner:
             }
         else:
             config["provenance"] = {"mode": "live"}
+        from traderharness.agents.execution_policy import LEGACY_POLICIES
+
+        policies = self._execution_policies()
+        if policies != LEGACY_POLICIES:
+            config.update(policies)
         return config
+
+    def _execution_policies(self) -> dict[str, str]:
+        """Select once from persisted recording declarations before any request."""
+        from traderharness.agents.execution_policy import resolve_recording_policies
+
+        if self._execution_policy_cache is None:
+            kwargs: dict[str, Any] = {"saved_config": asdict(self._config)}
+            path = self._config.replay_path
+            if path is None:
+                kwargs["creating_new"] = True
+            elif path.is_dir():
+                from traderharness.trajectory.bundle import ScopedReplayPlayer
+
+                player = ScopedReplayPlayer(path)
+                kwargs["manifest"] = player.manifest.to_dict()
+            else:
+                from traderharness.trajectory.replay import ReplayPlayer
+
+                kwargs["cassette_meta"] = ReplayPlayer(path).execution_policy_declarations
+            self._execution_policy_cache = resolve_recording_policies(**kwargs)
+        return dict(self._execution_policy_cache)
 
     def _resolved_entity_mask_style(self) -> str:
         path = self._config.replay_path
@@ -274,7 +340,7 @@ class BacktestRunner:
         if path.is_dir():
             from traderharness.trajectory.bundle import ReplayBundleManifest
 
-            return ReplayBundleManifest.load(path).entity_mask_style
+            return ReplayBundleManifest.load(path / "manifest.json").entity_mask_style
         from traderharness.trajectory.replay import ReplayPlayer
 
         return ReplayPlayer(path).entity_mask_style

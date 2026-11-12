@@ -55,6 +55,7 @@ def clean_min5(frame: pd.DataFrame) -> pd.DataFrame:
     for column in MIN5_COLUMNS:
         if column not in out.columns:
             out[column] = pd.NA
-    out = out[MIN5_COLUMNS].drop_duplicates(["stock_code", "datetime"], keep="last")
+    metadata = [name for name in ("data_source", "quality_version") if name in out]
+    out = out[MIN5_COLUMNS + metadata].drop_duplicates(["stock_code", "datetime"], keep="last")
     out["year"] = out["datetime"].dt.year.astype(int)
     return out.reset_index(drop=True)

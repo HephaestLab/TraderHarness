@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 
@@ -116,10 +117,7 @@ class Portfolio:
 
         sellable = pos.sellable_quantity(trade_date)
         if quantity > sellable:
-            raise ValueError(
-                f"T+1 限制: {stock_code} 当天买入部分不可卖出，"
-                f"可卖 {sellable} 股，尝试卖出 {quantity} 股"
-            )
+            raise ValueError(f"T+1 限制: {stock_code} 当天买入部分不可卖出，可卖 {sellable} 股，尝试卖出 {quantity} 股")
 
         amount = (price * quantity).quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
         commission = (amount * commission_rate).quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
@@ -149,9 +147,7 @@ class Portfolio:
         }
 
     def total_value(self, prices: dict[str, Decimal]) -> Decimal:
-        market_value = sum(
-            (prices.get(code, pos.avg_cost) * pos.quantity) for code, pos in self.positions.items()
-        )
+        market_value = sum((prices.get(code, pos.avg_cost) * pos.quantity) for code, pos in self.positions.items())
         return (self.cash + Decimal(market_value)).quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
 
     def record_equity(self, trade_date: date, prices: dict[str, Decimal]) -> None:
@@ -160,6 +156,48 @@ class Portfolio:
     @property
     def equity_curve(self) -> list[tuple[date, Decimal]]:
         return list(self._equity_history)
+
+    def export_state(self) -> dict:
+        return {
+            "cash": self.cash,
+            "positions": {code: asdict(pos) for code, pos in self.positions.items()},
+            "equity_history": self.equity_curve,
+        }
+
+    def restore_state(self, state: dict) -> None:
+        """Environment-owned restore, including unsettled lots; not an agent tool."""
+        cash = state["cash"]
+        if not isinstance(cash, Decimal) or not cash.is_finite() or cash < 0:
+            raise ValueError("invalid portfolio cash in checkpoint")
+        positions = {}
+        for code, raw in state["positions"].items():
+            if (
+                code != raw["stock_code"]
+                or not isinstance(raw["quantity"], int)
+                or raw["quantity"] <= 0
+                or not isinstance(raw["avg_cost"], Decimal)
+                or not raw["avg_cost"].is_finite()
+                or raw["avg_cost"] <= 0
+                or not isinstance(raw["buy_date"], date)
+            ):
+                raise ValueError("invalid position in checkpoint")
+            pos = Position(code, raw["quantity"], raw["avg_cost"], raw["buy_date"])
+            pos._last_buy_date = raw["_last_buy_date"]
+            pos._last_buy_qty = raw["_last_buy_qty"]
+            if (
+                not isinstance(pos._last_buy_date, date)
+                or not isinstance(pos._last_buy_qty, int)
+                or pos._last_buy_qty < 0
+            ):
+                raise ValueError("invalid T+1 state in checkpoint")
+            positions[code] = pos
+        history = deepcopy(state["equity_history"])
+        if any(
+            not isinstance(day, date) or not isinstance(value, Decimal) or not value.is_finite()
+            for day, value in history
+        ):
+            raise ValueError("invalid equity history in checkpoint")
+        self.cash, self.positions, self._equity_history = cash, positions, history
 
 
 class PortfolioView:
@@ -174,7 +212,7 @@ class PortfolioView:
 
     @property
     def positions(self) -> dict[str, Position]:
-        return dict(self._portfolio.positions)
+        return deepcopy(self._portfolio.positions)
 
     def total_value(self, prices: dict[str, Decimal]) -> Decimal:
         return self._portfolio.total_value(prices)

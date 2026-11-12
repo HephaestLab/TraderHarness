@@ -10,6 +10,8 @@ vi.mock("../api", () => ({
     createAgent: vi.fn(),
     updateAgent: vi.fn(),
     deleteAgent: vi.fn(),
+    createAgentVersion: vi.fn(),
+    compareAgentVersions: vi.fn(),
   },
 }));
 
@@ -72,5 +74,28 @@ describe("Agents", () => {
     expect(screen.getByRole("checkbox", { name: /基本面.*get_fundamentals/i })).not.toBeDisabled();
 
     await waitFor(() => expect(mockedApi.tools).toHaveBeenCalled());
+  });
+
+  it("creates a child version without offering to overwrite the parent", async () => {
+    const template = (await mockedApi.agents())[0];
+    const version = { ...template, id: 'breakout-v001', name: '突破初版', builtin: false,
+      version_metadata: { family: 'breakout', number: 1, parent_id: null, hypothesis: '初始假设', created_at: '', content_sha256: 'original' },
+      strategy_spec: { entry: '放量突破' },
+    };
+    mockedApi.agents.mockResolvedValue([version]);
+    mockedApi.createAgentVersion.mockResolvedValue({ success: true, card: { ...version, id: 'breakout-v002' }, changes: [] });
+    render(<Agents />);
+    await screen.findByText('突破初版');
+    expect(screen.queryByRole('button', { name: '编辑 突破初版' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '删除 突破初版' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '改进 突破初版' }));
+    fireEvent.change(screen.getByLabelText('策略规则 / 入场'), { target: { value: '回踩后买入' } });
+    fireEvent.change(screen.getByLabelText('改进假设'), { target: { value: '降低集中度以限制单笔损失' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存新版本' }));
+    await waitFor(() => expect(mockedApi.createAgentVersion).toHaveBeenCalledWith(
+      expect.objectContaining({ strategy_spec: { entry: '回踩后买入' } }), 'breakout-v001', '降低集中度以限制单笔损失',
+    ));
+    expect(mockedApi.createAgentVersion.mock.calls.at(-1)?.[0]).not.toHaveProperty('version_metadata');
+    expect(mockedApi.updateAgent).not.toHaveBeenCalled();
   });
 });

@@ -2,13 +2,17 @@ import { Activity, BrainCircuit, CandlestickChart as ChartIcon, ChevronLeft, Che
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { api } from "../api";
+import { conditionSymbol } from "../conditionalOrders";
 import { DecisionTimeline } from "../components/DecisionTimeline";
+import { ZeroOrderNotice } from '../components/ResearchQuality';
 import { DrawdownChart } from "../components/DrawdownChart";
 import { EquityChart, type EquityMarker } from "../components/EquityChart";
 import { ErrorNotice, Metric, PageHeader } from "../components/Metric";
 import { ResultCompare } from "../components/ResultCompare";
 import { useToast } from "../components/Toast";
 import { TradeReviewWorkbench } from "../components/TradeReviewWorkbench";
+import { ActionRail, Workspace, type ActionEvidence } from "../components/Workspace";
+import { useCodexPage } from "../codex/PageBridge";
 import {
   agentDisplayName,
   behaviorLabel,
@@ -24,6 +28,17 @@ import type { AnalyzedAgent, ResultAnalysis, ResultSummary } from "../types";
 
 function pct(value?: number) {
   return value == null ? "—" : `${value.toFixed(2)}%`;
+}
+
+function recordedExcessReturn(agent: AnalyzedAgent): number | undefined {
+  const recorded = agent.vs_benchmark;
+  if (Number.isFinite(recorded.alpha)) return recorded.alpha;
+  const benchmarkReturn = recorded.benchmark_return_pct;
+  const agentReturn = agent.metrics.total_return_pct;
+  if (Number.isFinite(benchmarkReturn) && Number.isFinite(agentReturn)) {
+    return agentReturn! - benchmarkReturn;
+  }
+  return undefined;
 }
 
 function signedMoney(value: number) {
@@ -97,8 +112,11 @@ export function Results() {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [evidenceLoading, setEvidenceLoading] = useState(false);
+  const [sharing, setSharing] = useState(false);
   const [filter, setFilter] = useState("");
   const [sort, setSort] = useState<SortMode>("latest");
+  const [libraryCount,setLibraryCount]=useState(48);
+  useEffect(()=>setLibraryCount(48),[filter,sort]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [compareFiles, setCompareFiles] = useState<string[] | null>(null);
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
@@ -108,6 +126,24 @@ export function Results() {
   const file = params.get("file");
   const revealEntities = Boolean(file && revealedFile === file);
   const requestKeyRef = useRef("");
+
+  async function shareSummary() {
+    if (!file || sharing) return;
+    setSharing(true);
+    try {
+      const response = await fetch(`/api/results/${encodeURIComponent(file)}/share`);
+      if (!response.ok) {
+        const problem = await response.json().catch(() => ({}));
+        throw new Error(problem.detail || `导出失败 (${response.status})`);
+      }
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url; link.download = "traderharness-result.zip"; link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      toast.info("分享包已生成：包含离线结果页、Markdown 摘要和审计清单");
+    } catch (reason) { toast.error(`分享导出失败：${(reason as Error).message}`); }
+    finally { setSharing(false); }
+  }
 
   useEffect(() => {
     let stopped = false;
@@ -269,19 +305,19 @@ export function Results() {
     <section>
       <PageHeader
         eyebrow="研究档案"
-        title={mode === "compare" ? "跨回测对比" : mode === "detail" ? "回测研究档案" : "结果资料库"}
+        title={mode === "compare" ? "跨回测对比" : mode === "detail" ? "回测结果" : "结果资料库"}
         description={
           mode === "compare"
             ? "叠加多个已完成回测的权益曲线，横向对比关键指标。"
             : mode === "detail"
-              ? "在同一工件中检查绩效、行为、基准和逐笔交易证据。"
+              ? undefined
               : "所有本地结果工件均可检查、复盘、对比和导出。"
         }
         actions={
           mode === "detail" && analysis ? (
             <>
               <button className="button secondary" onClick={() => setParams({})}><ChevronLeft size={16} /> 返回资料库</button>
-              {analysis.entity_view?.available ? (
+              <details className="page-options"><summary className="button">显示与导出</summary><div className="page-options-body">{analysis.entity_view?.available ? (
                 <label className={`entity-reveal-switch${revealEntities ? " active" : ""}`}>
                   <input
                     type="checkbox"
@@ -295,6 +331,9 @@ export function Results() {
                   <span>{revealEntities ? "已显示真实实体" : "显示真实实体"}</span>
                 </label>
               ) : null}
+              <button className="button secondary" disabled={sharing || !file} onClick={() => void shareSummary()}>
+                <Download size={16} />{sharing ? "正在检查并打包…" : "导出分享页"}
+              </button>
               <a
                 className="button secondary"
                 href={`/api/results/${encodeURIComponent(file ?? "")}`}
@@ -303,7 +342,7 @@ export function Results() {
               >
                 <Download size={16} />
                 导出完整工件
-              </a>
+              </a></div></details>
             </>
           ) : undefined
         }
@@ -332,8 +371,18 @@ export function Results() {
       {mode === "detail" && analysis ? (
         <ResultDetail
           analysis={analysis}
+          resultFile={file ?? ""}
+          initialAgentId={params.get("agent")}
+          initialTab={params.get("tab")}
           evidenceLoading={evidenceLoading}
           onLoadEvidence={loadFullEvidence}
+          onViewChange={(agentId, tab) => {
+            const next = new URLSearchParams(params);
+            if (agentId) next.set("agent", agentId);
+            else next.delete("agent");
+            next.set("tab", tab);
+            setParams(next, { replace: true });
+          }}
         />
       ) : null}
       {mode === "library" ? (
@@ -379,7 +428,7 @@ export function Results() {
             </div>
           ) : null}
           <div className="result-library">
-            {visibleItems.map((item) => {
+            {visibleItems.slice(0,libraryCount).map((item) => {
               const tone = statusTone(item.status);
               return (
                 <article
@@ -429,6 +478,7 @@ export function Results() {
                 </article>
               );
             })}
+            {visibleItems.length>libraryCount && <button className="button" onClick={()=>setLibraryCount(n=>n+48)}>加载更多结果（已显示 {libraryCount} / {visibleItems.length}）</button>}
             {!visibleItems.length ? (
               <div className="empty-state panel">
                 {items.length ? "没有匹配筛选条件的结果工件。" : "尚无回测结果工件。"}
@@ -470,10 +520,9 @@ function ComparisonOverview({
     final_value: analysis.agents[id].metrics.final_value ?? 0,
     trade_count: analysis.agents[id].trades.length,
   }));
-  const benchmarkDaily = analysis.benchmark.daily;
-  const benchmarkReturn = benchmarkDaily.length > 1
-    ? (benchmarkDaily.at(-1)!.equity / benchmarkDaily[0].equity - 1) * 100
-    : null;
+  const hasBenchmarkComparison = rows.some((row) => recordedExcessReturn(analysis.agents[row.agent_id]) != null);
+  const topReturn = Math.max(...rows.map((row) => row.total_return_pct));
+  const leaders = rows.filter((row) => row.total_return_pct === topReturn);
   const series = useMemo(() => {
     const values = agentIds.map((id, index) => ({
       label: `${agentDisplayName(id, id)}（${id}）`,
@@ -505,8 +554,8 @@ function ComparisonOverview({
       <article className="panel comparison-ranking">
         <div className="panel-heading">
           <div><span className="eyebrow">对比总览</span><h2>横向排名</h2></div>
-          {analysis.comparison ? (
-            <span className="status-chip"><Trophy size={13} /> 最佳：{agentDisplayName(analysis.comparison.best_agent_id, analysis.comparison.best_agent_id)}</span>
+          {leaders.length ? (
+            <span className="status-chip"><Trophy size={13} /> {leaders.length > 1 ? `最高收益并列：${leaders.length} 个策略` : `区间收益最高：${agentDisplayName(leaders[0].agent_id, leaders[0].agent_id)}`}</span>
           ) : null}
         </div>
         <div className="table-wrap">
@@ -514,22 +563,23 @@ function ComparisonOverview({
             <thead>
               <tr>
                 <th>排名</th><th>智能体</th><th>累计收益</th>
-                {benchmarkReturn != null ? <th>相对 {benchmarkLabel(analysis.benchmark.name)}</th> : null}
+                {hasBenchmarkComparison ? <th>相对 {benchmarkLabel(analysis.benchmark.name)}</th> : null}
                 <th>夏普比率</th><th>最大回撤</th><th>胜率</th><th>成交次数</th><th />
               </tr>
             </thead>
             <tbody>
               {rows.map((row) => {
-                const excess = benchmarkReturn == null ? null : row.total_return_pct - benchmarkReturn;
+                const excess = recordedExcessReturn(analysis.agents[row.agent_id]);
+                const rank = 1 + rows.filter((other) => other.total_return_pct > row.total_return_pct).length;
                 return (
                   <tr key={row.agent_id}>
-                    <td>#{row.rank}</td>
+                    <td>#{rank}</td>
                     <td><code>{agentDisplayName(row.agent_id, row.agent_id)}（{row.agent_id}）</code></td>
                     <td className={row.total_return_pct >= 0 ? "positive" : "negative"}>{pct(row.total_return_pct)}</td>
-                    {excess != null ? (
-                      <td className={excess >= 0 ? "positive" : "negative"}>{excess >= 0 ? "+" : ""}{excess.toFixed(2)}%</td>
+                    {hasBenchmarkComparison ? (
+                      <td className={excess == null ? undefined : excess >= 0 ? "positive" : "negative"}>{excess == null ? "—" : `${excess >= 0 ? "+" : ""}${excess.toFixed(2)}%`}</td>
                     ) : null}
-                    <td>{row.sharpe_ratio.toFixed(2)}</td>
+                    <td>{analysis.trading_days < 20 ? "样本较短" : row.sharpe_ratio.toFixed(2)}</td>
                     <td className="negative">{pct(row.max_drawdown_pct)}</td>
                     <td>{pct(row.win_rate)}</td>
                     <td>{row.trade_count}</td>
@@ -547,17 +597,36 @@ function ComparisonOverview({
 
 function ResultDetail({
   analysis,
+  resultFile,
+  initialAgentId,
+  initialTab,
   evidenceLoading,
   onLoadEvidence,
+  onViewChange,
 }: {
   analysis: ResultAnalysis;
+  resultFile: string;
+  initialAgentId: string | null;
+  initialTab: string | null;
   evidenceLoading: boolean;
   onLoadEvidence: () => void;
+  onViewChange: (agentId: string | null, tab: "review" | "securities" | "overview" | "decisions" | "trades") => void;
 }) {
   const agentIds = Object.keys(analysis.agents);
   const isMultiAgent = agentIds.length > 1;
-  const [agentId, setAgentId] = useState<string | null>(isMultiAgent ? null : agentIds[0] ?? null);
-  const [tab, setTab] = useState<"review" | "securities" | "overview" | "decisions" | "trades">("review");
+  const resultTabs = useMemo(() => new Set(["review", "securities", "overview", "decisions", "trades"]), []);
+  const initialAgent = initialAgentId && agentIds.includes(initialAgentId) ? initialAgentId : null;
+  const normalizedInitialTab = resultTabs.has(initialTab ?? "")
+    ? initialTab as "review" | "securities" | "overview" | "decisions" | "trades"
+    : "review";
+  const [agentId, setAgentId] = useState<string | null>(isMultiAgent ? initialAgent : agentIds[0] ?? null);
+  const [tab, setTab] = useState<"review" | "securities" | "overview" | "decisions" | "trades">(normalizedInitialTab);
+  const [selectedDate,setSelectedDate]=useState<string>();
+  const [inspected,setInspected]=useState<ActionEvidence|null>(null);
+  useEffect(()=>{setSelectedDate(undefined);setInspected(null);},[resultFile,agentId,analysis.entity_view?.mode]);
+  const requestedEvidenceRef = useRef("");
+  const evidenceKey = `${resultFile}:${analysis.entity_view?.mode ?? "masked"}`;
+  const { setPageDetails } = useCodexPage();
 
   const activeAgentId = agentId ?? agentIds[0] ?? "";
   const agent = analysis.agents[activeAgentId] ?? analysis.agents[agentIds[0]];
@@ -567,7 +636,7 @@ function ResultDetail({
     if (!agent) return [];
     const values = [{
       label: `${agentDisplayName(activeAgentId, activeAgentId)}（${activeAgentId}）`,
-      color: "#48d597",
+      color: "#85d5bc",
       values: agent.daily.map((point) => [point.date, point.equity] as [string, number]),
     }];
     if (analysis.benchmark.daily.length) {
@@ -590,16 +659,62 @@ function ResultDetail({
     });
   }, [agent]);
 
+  useEffect(() => {
+    if (initialAgentId && agentIds.includes(initialAgentId)) setAgentId(initialAgentId);
+  }, [agentIds, initialAgentId]);
+  useEffect(() => {
+    if (resultTabs.has(initialTab ?? "")) {
+      setTab(initialTab as "review" | "securities" | "overview" | "decisions" | "trades");
+    }
+  }, [initialTab, resultTabs]);
+  useEffect(() => {
+    if (tab === "decisions" && analysis.detail === "summary" && !evidenceLoading && requestedEvidenceRef.current !== evidenceKey) {
+      requestedEvidenceRef.current = evidenceKey;
+      onLoadEvidence();
+    }
+  }, [tab, analysis.detail, evidenceLoading, evidenceKey, onLoadEvidence]);
+  useEffect(() => {
+    setPageDetails({
+      view: "result_dossier",
+      result_file: resultFile,
+      run_id: analysis.codex?.run_id,
+      agent_id: agentId,
+      tab,
+      status: analysis.status,
+      start_date: analysis.start_date,
+      end_date: analysis.end_date,
+      trading_days: analysis.trading_days,
+      entity_mode: analysis.entity_view?.mode ?? "masked",
+      decision_provider: analysis.config.decision_provider,
+    });
+  }, [agentId, analysis, resultFile, setPageDetails, tab]);
+
+  const chooseAgent = (next: string | null) => {
+    setAgentId(next);
+    onViewChange(next, tab);
+  };
+  const chooseTab = (next: "review" | "securities" | "overview" | "decisions" | "trades") => {
+    setTab(next);
+    onViewChange(agentId ?? activeAgentId, next);
+  };
   if (isMultiAgent && !agentId) {
-    return <ComparisonOverview analysis={analysis} onSelectAgent={setAgentId} />;
+    return <ComparisonOverview analysis={analysis} onSelectAgent={(next) => chooseAgent(next)} />;
   }
   if (!agent) return <div className="empty-state panel">该工件不包含智能体结果。</div>;
-  const benchmark = analysis.benchmark.daily;
-  const benchmarkReturn = benchmark.length > 1 ? (benchmark.at(-1)!.equity / benchmark[0].equity - 1) * 100 : 0;
-  const excessReturn = (agent.metrics.total_return_pct ?? 0) - benchmarkReturn;
+  const excessReturn = recordedExcessReturn(agent);
+  const fixedRuleReplay = (analysis.config.provenance as { decision_source?: string } | undefined)?.decision_source === "offline_fixed_rule";
 
   return (
-    <>
+    <div
+      className="result-detail"
+      data-codex-kind="result"
+      data-codex-id={`result-${resultFile}`}
+      data-codex-label={`回测结果 ${resultFile}`}
+      data-codex-identifiers={JSON.stringify({ result_file: resultFile, run_id: analysis.codex?.run_id, agent_id: activeAgentId })}
+    >
+      {fixedRuleReplay ? (
+        <p role="status" className="run-announcement">固定规则演示：真实历史行情上的录制回放，没有调用模型；以下收益不代表模型策略表现。</p>
+      ) : null}
       {analysis.entity_view?.mode === "original" ? (
         <div className="entity-reveal-notice" role="status" aria-label="实体遮罩已解除">
           <Eye size={16} />
@@ -613,48 +728,63 @@ function ResultDetail({
         </div>
         {isMultiAgent ? (
           <>
-            <button className="button secondary" onClick={() => setAgentId(null)}><ChevronLeft size={16} /> 返回对比总览</button>
-            <label><span>智能体</span><select value={activeAgentId} onChange={(event) => setAgentId(event.target.value)}>{agentIds.map((id) => <option key={id} value={id}>{agentDisplayName(id, id)}（{id}）</option>)}</select></label>
+            <button className="button secondary" onClick={() => chooseAgent(null)}><ChevronLeft size={16} /> 返回对比总览</button>
+            <label><span>智能体</span><select value={activeAgentId} onChange={(event) => chooseAgent(event.target.value)}>{agentIds.map((id) => <option key={id} value={id}>{agentDisplayName(id, id)}（{id}）</option>)}</select></label>
           </>
         ) : <code>{agentDisplayName(activeAgentId, activeAgentId)}（{activeAgentId}）</code>}
       </div>
       <div className="metric-grid dossier-metrics">
         <Metric label="累计收益" value={pct(agent.metrics.total_return_pct)} tone={(agent.metrics.total_return_pct ?? 0) >= 0 ? "positive" : "negative"} />
-        <Metric label="夏普比率" value={agent.metrics.sharpe_ratio?.toFixed(2) ?? "—"} note="风险调整后收益" />
-        <Metric label="最大回撤" value={pct(agent.metrics.max_drawdown_pct)} tone="negative" />
-        <Metric label={`相对 ${benchmarkLabel(analysis.benchmark.name)}`} value={pct(excessReturn)} tone={excessReturn >= 0 ? "positive" : "negative"} />
-        <Metric label="胜率" value={pct(agent.metrics.win_rate)} note={`${agent.trades.length} 笔已记录成交`} />
-        <Metric label="年化收益" value={pct(agent.metrics.annual_return_pct)} />
+        <Metric label="最大回撤" value={pct(agent.metrics.max_drawdown_pct)} tone="negative" note="按日终净值采样" />
+        <Metric label={`相对 ${benchmarkLabel(analysis.benchmark.name)}`} value={pct(excessReturn)} tone={excessReturn == null ? undefined : excessReturn >= 0 ? "positive" : "negative"} note={excessReturn == null ? "缺少同区间基准记录" : undefined} />
+<Metric label="已确认成交" value={`${agent.trades.length} 笔`} note={agent.trades.length ? `胜率 ${pct(agent.metrics.win_rate)}` : "胜率不适用"} />
       </div>
+      {analysis.config.metrics_contract_version !== 2 ? <p className="muted" role="note">旧版统计口径：回撤和连续亏损可能未计入初始资金至首日日终的变化。保留原始记录，请结合逐日净值复核，勿直接用于优化结论。</p> : null}
+      {analysis.trading_days < 20 ? <p className="muted" role="note">少于 20 个交易日，仅突出区间表现；年化收益和夏普不作为本页结论。20 日是展示门槛，并不代表统计充分。</p> : null}
+      <Workspace label="回测复盘工作区" defaultFocus rail={<ActionRail mode="review" name={agentDisplayName(activeAgentId,activeAgentId)} completed={agent.decisions.at(-1) ? {id:`decision-${activeAgentId}-${agent.decisions.length-1}`,title:'最后一条策略说明',detail:agent.decisions.at(-1)!.content,time:agent.decisions.at(-1)!.date,raw:agent.decisions.at(-1),identifiers:{result_file:resultFile,agent_id:activeAgentId}} : agent.reasoning_coverage.responses ? {id:`coverage-${activeAgentId}`,title:`${agent.reasoning_coverage.responses} 条策略说明已归档`,detail:'当前为绩效摘要。进入完整决策轨迹，按日期检查已保存的策略说明与工具返回。',raw:agent.reasoning_coverage,kind:'归档统计',identifiers:{result_file:resultFile,agent_id:activeAgentId}} : undefined} current={{title:analysis.codex?.replay_verified?'环境回放已验证':'环境回放尚未验证',detail:`${agent.trades.length} 笔成交 · ${agent.trade_reviews.filter(r=>r.evidence_status==='partial').length} 笔证据不完整。回放一致与策略合规分别判断。`}} next={{title:selectedDate?`正在复盘 ${formatDate(selectedDate)}`:'选择一个日期开始复盘',detail:'点击权益曲线或使用键盘定位，联动下方交易与决策记录。'}} selected={inspected} onSelect={setInspected} onClose={()=>setInspected(null)} footer={`${analysis.trading_days} 个交易日 · ${analysis.entity_view?.mode==='original'?'原始实体视图':'遮罩实体视图'}`}><a className="text-action" href="/experiments">提出优化假设 →</a></ActionRail>}>
+        <article className="panel workspace-chart"><div className="panel-heading"><h3>权益曲线与基准</h3><span className="status-chip">{agent.daily.length} 个观测点</span></div><EquityChart key={`${resultFile}:${activeAgentId}:${analysis.entity_view?.mode}`} series={series} markers={markers} selectedDate={selectedDate} onDateSelect={date=>{setSelectedDate(date);setInspected(null);}}/><p className="workspace-chart-note">{selectedDate?`${formatDate(selectedDate)} · ${agent.trades.filter(t=>(t.trade_date ?? t.date)===selectedDate).length} 笔成交。`:'点击曲线锁定日期。'} 评估数据与智能体当时可见证据分别标注。{selectedDate && <button className="text-action" onClick={()=>setSelectedDate(undefined)}>清除日期定位</button>}</p></article>
+      </Workspace>
+<details className="progressive-panel extra-performance"><summary>更多绩效指标<span>夏普、年化收益与胜率</span></summary><div className="metric-grid"><Metric label="夏普比率" value={analysis.trading_days < 20 ? "样本较短" : agent.metrics.sharpe_ratio?.toFixed(2) ?? "—"}/><Metric label="年化收益" value={analysis.trading_days < 20 ? "样本较短" : pct(agent.metrics.annual_return_pct)}/><Metric label="胜率" value={agent.trades.length ? pct(agent.metrics.win_rate) : "不适用"}/></div></details>
       <div className="dossier-tabs" role="tablist">
-        <button className={tab === "review" ? "active" : ""} onClick={() => setTab("review")}><ChartIcon size={15} /> 逐笔复盘 <span>{agent.trade_reviews.length}</span></button>
-        <button className={tab === "securities" ? "active" : ""} onClick={() => setTab("securities")}><CircleDollarSign size={15} /> 证券收益 <span>{agent.security_performance?.length ?? 0}</span></button>
-        <button className={tab === "overview" ? "active" : ""} onClick={() => setTab("overview")}><Activity size={15} /> 绩效总览</button>
+        <button className={tab === "review" ? "active" : ""} onClick={() => chooseTab("review")}><ChartIcon size={15} /> 逐笔复盘 <span>{agent.trade_reviews.length}</span></button>
+        <button className={tab === "securities" ? "active" : ""} onClick={() => chooseTab("securities")}><CircleDollarSign size={15} /> 证券收益 <span>{agent.security_performance?.length ?? 0}</span></button>
+        <button className={tab === "overview" ? "active" : ""} onClick={() => chooseTab("overview")}><Activity size={15} /> 绩效总览</button>
         <button
           className={tab === "decisions" ? "active" : ""}
-          onClick={() => {
-            setTab("decisions");
-            if (analysis.detail === "summary") onLoadEvidence();
-          }}
+          onClick={() => chooseTab("decisions")}
         ><BrainCircuit size={15} /> 完整决策轨迹 <span>{agent.reasoning_coverage.responses}</span></button>
-        <button className={tab === "trades" ? "active" : ""} onClick={() => setTab("trades")}><List size={15} /> 成交台账 <span>{agent.trades.length}</span></button>
+        <button className={tab === "trades" ? "active" : ""} onClick={() => chooseTab("trades")}><List size={15} /> 成交台账 <span>{agent.trades.length}</span></button>
       </div>
-      {tab === "review" ? <TradeReviewWorkbench agent={agent} /> : null}
-      {tab === "securities" ? <SecurityPerformancePanel agent={agent} /> : null}
-      {tab === "overview" ? <Overview agent={agent} series={series} markers={markers} /> : null}
+      <ZeroOrderNotice value={agent.zero_order_diagnosis} onReview={() => chooseTab('decisions')} />
+      {tab === "review" ? <TradeReviewWorkbench agent={agent} resultFile={resultFile} agentId={activeAgentId} selectedDate={selectedDate} /> : null}
+      {tab === "securities" ? <SecurityPerformancePanel agent={agent} resultFile={resultFile} agentId={activeAgentId} /> : null}
+      {tab === "overview" ? <Overview agent={agent} /> : null}
       {tab === "decisions" ? (
         <article className="panel decision-panel">
-          {evidenceLoading || analysis.detail === "summary"
-            ? <div className="empty-state" role="status">正在按需加载完整决策与工具证据…</div>
-            : <DecisionTimeline agent={agent} />}
+          {evidenceLoading
+             ? <div className="empty-state" role="status">正在按需加载完整决策与工具证据…</div>
+             : analysis.detail === "summary"
+               ? <div className="empty-state"><p>完整证据尚未载入。</p><button className="button secondary" onClick={onLoadEvidence}>重新加载完整证据</button></div>
+              : <DecisionTimeline agent={agent} resultFile={resultFile} agentId={activeAgentId} selectedDate={selectedDate} onDateSelect={setSelectedDate} />}
         </article>
       ) : null}
-      {tab === "trades" ? <TradeLedger agent={agent} /> : null}
-    </>
+      {tab === "trades" ? <TradeLedger agent={agent} resultFile={resultFile} agentId={activeAgentId} /> : null}
+      {analysis.config.decision_provider === "codex_host" ? (
+        <details className="progressive-panel provenance-disclosure"><summary>数据来源与验证<span>{analysis.codex?.replay_verified ? "环境回放已验证" : "环境回放尚未验证"}</span></summary><div className="entity-reveal-notice codex-provenance-notice" role="status" aria-label="Codex 托管决策">
+          <BrainCircuit size={16} />
+          <span>
+            <strong>Codex 托管决策</strong>：行情、工具执行、撮合和组合状态均由 TraderHarness 控制
+            {analysis.codex?.action_count != null ? ` · ${analysis.codex.action_count} 条审计动作` : ""}
+            {analysis.codex?.replay_verified ? " · 无模型回放已验证（不代表策略合规）" : " · 无模型回放尚未验证"}
+          </span>
+        </div></details>
+      ) : null}
+
+    </div>
   );
 }
 
-function SecurityPerformancePanel({ agent }: { agent: AnalyzedAgent }) {
+function SecurityPerformancePanel({ agent, resultFile, agentId }: { agent: AnalyzedAgent; resultFile: string; agentId: string }) {
   const rows = agent.security_performance ?? [];
   const realizedPnl = rows.reduce((sum, row) => sum + row.realized_pnl, 0);
   const winners = rows.filter((row) => row.realized_pnl > 0).length;
@@ -681,7 +811,14 @@ function SecurityPerformancePanel({ agent }: { agent: AnalyzedAgent }) {
             const tone = row.realized_pnl > 0 ? "positive" : row.realized_pnl < 0 ? "negative" : "";
             const returnTone = row.realized_return_pct != null && row.realized_return_pct > 0 ? "positive" : row.realized_return_pct != null && row.realized_return_pct < 0 ? "negative" : "";
             return (
-              <tr key={row.code}>
+              <tr
+                key={row.code}
+                data-codex-kind="security"
+                data-codex-id={`security-${agentId}-${row.code}`}
+                data-codex-label={`${securityLabel(row.code, row.name)} 累计操作收益`}
+                data-codex-identifiers={JSON.stringify({ result_file: resultFile, agent_id: agentId, stock_code: row.code })}
+                data-codex-payload={JSON.stringify({ realized_pnl: row.realized_pnl, realized_return_pct: row.realized_return_pct, trade_count: row.trade_count, status: row.status })}
+              >
                 <td><strong>{securityLabel(row.code, row.name)}</strong></td>
                 <td><span className={`position-status ${row.status}`}>{row.open_quantity > 0 ? `持仓中 · ${row.open_quantity.toLocaleString("zh-CN")} 股` : "已清仓"}</span></td>
                 <td>{row.trade_count} 笔<small>{row.buy_count} 买 · {row.sell_count} 卖</small></td>
@@ -700,21 +837,9 @@ function SecurityPerformancePanel({ agent }: { agent: AnalyzedAgent }) {
   );
 }
 
-function Overview({
-  agent,
-  series,
-  markers,
-}: {
-  agent: AnalyzedAgent;
-  series: Parameters<typeof EquityChart>[0]["series"];
-  markers: EquityMarker[];
-}) {
+function Overview({agent}: {agent: AnalyzedAgent}) {
   return (
     <div className="overview-grid">
-      <article className="panel equity-panel">
-        <div className="panel-heading"><div><span className="eyebrow">账户组合证据</span><h2>权益曲线与基准对比</h2></div><span className="status-chip">{agent.daily.length} 个观测点</span></div>
-        <EquityChart series={series} markers={markers} />
-      </article>
       <article className="panel drawdown-panel">
         <div className="panel-heading"><div><span className="eyebrow">下行路径</span><h2>水下回撤曲线</h2></div></div>
         <DrawdownChart points={agent.daily} />
@@ -723,7 +848,7 @@ function Overview({
         <div className="panel-heading"><div><span className="eyebrow">智能体行为</span><h2>执行行为指纹</h2></div></div>
         <dl>
           {Object.entries(agent.behavior).map(([key, value]) => (
-            <div key={key}><dt>{behaviorLabel(key)}</dt><dd>{String(value)}</dd></div>
+            <div key={key}><dt>{behaviorLabel(key)}</dt><dd>{value == null ? "未记录" : String(value)}</dd></div>
           ))}
         </dl>
       </article>
@@ -745,7 +870,7 @@ function Overview({
   );
 }
 
-function TradeLedger({ agent }: { agent: AnalyzedAgent }) {
+function TradeLedger({ agent, resultFile, agentId }: { agent: AnalyzedAgent; resultFile: string; agentId: string }) {
   const conditionalOrders = agent.conditional_orders ?? [];
   return (
     <>
@@ -754,7 +879,15 @@ function TradeLedger({ agent }: { agent: AnalyzedAgent }) {
       <div className="table-wrap"><table><thead><tr><th>日期 / 窗口</th><th>证券代码</th><th>方向</th><th>数量</th><th>价格</th><th>成交额</th><th>决策理由</th></tr></thead>
         <tbody>{agent.trades.map((trade, index) => {
           const side = trade.side ?? trade.action ?? "—";
-          return <tr key={`${trade.trade_date}-${trade.stock_code}-${index}`}><td>{formatDate(trade.trade_date ?? trade.date)}<small>{windowLabel(trade.window)}</small></td><td>{securityLabel(trade.stock_code, trade.stock_name)}</td><td><span className={`side ${side.toLowerCase()}`}>{sideLabel(side)}</span></td><td>{trade.quantity ?? "—"}</td><td>{trade.price == null ? "—" : Number(trade.price).toFixed(2)}</td><td>{trade.amount == null ? "—" : Number(trade.amount).toLocaleString("zh-CN")}</td><td className="rationale-cell">{trade.signal_reasoning ?? trade.reasoning ?? "—"}</td></tr>;
+          const tradeId = `trade-${agentId}-${trade.trade_date ?? trade.date ?? "unknown"}-${trade.stock_code ?? "unknown"}-${index}`;
+          return <tr
+            key={`${trade.trade_date}-${trade.stock_code}-${index}`}
+            data-codex-kind="trade"
+            data-codex-id={tradeId}
+            data-codex-label={`${formatDate(trade.trade_date ?? trade.date)} ${securityLabel(trade.stock_code, trade.stock_name)} ${sideLabel(side)}`}
+            data-codex-identifiers={JSON.stringify({ result_file: resultFile, agent_id: agentId, trade_id: tradeId, stock_code: trade.stock_code, date: trade.trade_date ?? trade.date })}
+            data-codex-payload={JSON.stringify({ side, quantity: trade.quantity, price: trade.price, amount: trade.amount, reasoning: trade.signal_reasoning ?? trade.reasoning })}
+          ><td>{formatDate(trade.trade_date ?? trade.date)}<small>{windowLabel(trade.window)}</small></td><td>{securityLabel(trade.stock_code, trade.stock_name)}</td><td><span className={`side ${side.toLowerCase()}`}>{sideLabel(side)}</span></td><td>{trade.quantity ?? "—"}</td><td>{trade.price == null ? "—" : Number(trade.price).toFixed(2)}</td><td>{trade.amount == null ? "—" : Number(trade.amount).toLocaleString("zh-CN")}</td><td className="rationale-cell">{trade.signal_reasoning ?? trade.reasoning ?? "—"}</td></tr>;
         })}</tbody>
       </table></div>
       {!agent.trades.length ? <div className="empty-state">该智能体在本次回测中没有成交。</div> : null}
@@ -766,7 +899,7 @@ function TradeLedger({ agent }: { agent: AnalyzedAgent }) {
           <td><code>{order.order_id}</code><small>{order.created_day_index == null ? "—" : `第 ${order.created_day_index + 1} 个交易日`}</small></td>
           <td>{securityLabel(order.stock_code)}</td>
           <td><span className={`side ${order.side}`}>{sideLabel(order.side)}</span></td>
-          <td>{order.comparator === "price_lte" ? "≤" : "≥"} {Number(order.trigger_price).toFixed(2)}{order.protective ? <small>只可上移的保护价</small> : null}</td>
+          <td>{conditionSymbol(order.comparator)} {Number(order.trigger_price).toFixed(2)}{order.protective ? <small>只可上移的保护价</small> : null}</td>
           <td>{order.quantity === 0 ? "全部可卖" : order.quantity}</td>
           <td><span className="status-chip">{{ active: "活动", triggered: "已触发", cancelled: "已取消", expired: "已过期" }[order.status] ?? order.status}</span></td>
           <td>{order.revisions?.length ?? 0} 次修改<small>{order.attempts?.length ?? 0} 次触发尝试</small></td>

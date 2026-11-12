@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from traderharness.data.news_load_policy import CURRENT_NEWS_LOAD_POLICY, validate_news_load_policy
 from traderharness.paths import dataset_dir
 
 logger = logging.getLogger(__name__)
@@ -30,6 +31,7 @@ class NewsDataManager:
         self._templated = templated
         self._announcements: pd.DataFrame = pd.DataFrame()
         self._news: pd.DataFrame = pd.DataFrame()
+        self.news_load_policy = CURRENT_NEWS_LOAD_POLICY
 
     def _select_text_path(self, canonical_name: str, templated_name: str) -> Path:
         canonical = self._dir / canonical_name
@@ -45,7 +47,8 @@ class NewsDataManager:
         )
         return canonical
 
-    def load(self, start_date: date | None = None, end_date: date | None = None) -> None:
+    def load(self, start_date: date | None = None, end_date: date | None = None, *,
+             news_load_policy: str = CURRENT_NEWS_LOAD_POLICY) -> None:
         """Load news data. If date range provided, only loads relevant window.
 
         Safety margins:
@@ -54,6 +57,7 @@ class NewsDataManager:
         """
         from datetime import timedelta
 
+        self.news_load_policy = validate_news_load_policy(news_load_policy)
         ann_path = self._select_text_path(
             "announcements.parquet",
             "announcements_templated.parquet",
@@ -68,7 +72,7 @@ class NewsDataManager:
                 filters = ds.field("announcement_time") >= pa.scalar(pd.Timestamp(load_from))
                 if end_date:
                     filters = filters & (
-                        ds.field("announcement_time") <= pa.scalar(pd.Timestamp(end_date))
+                        ds.field("announcement_time") < pa.scalar(pd.Timestamp(end_date) + pd.Timedelta(days=1))
                     )
                 table = dataset.to_table(filter=filters)
                 self._announcements = table.to_pandas()
@@ -79,6 +83,9 @@ class NewsDataManager:
                 self._announcements["announcement_time"] = pd.to_datetime(
                     self._announcements["announcement_time"]
                 )
+                from traderharness.data.announcement_visibility import normalize_announcement_visibility
+
+                self._announcements = normalize_announcement_visibility(self._announcements)
             logger.info("Announcements loaded: %d rows", len(self._announcements))
         else:
             logger.warning("announcements.parquet not found at %s", ann_path)
@@ -96,9 +103,14 @@ class NewsDataManager:
                 dataset = ds.dataset(news_path, format="parquet")
                 filters = ds.field("display_time") >= pa.scalar(pd.Timestamp(load_from))
                 if end_date:
-                    filters = filters & (
-                        ds.field("display_time") <= pa.scalar(pd.Timestamp(end_date))
-                    )
+                    if self.news_load_policy == CURRENT_NEWS_LOAD_POLICY:
+                        filters = filters & (
+                            ds.field("display_time") < pa.scalar(pd.Timestamp(end_date) + pd.Timedelta(days=1))
+                        )
+                    else:
+                        # Only immutable old recordings select the original
+                        # midnight cutoff; fresh runs use the full final day.
+                        filters = filters & (ds.field("display_time") <= pa.scalar(pd.Timestamp(end_date)))
                 table = dataset.to_table(filter=filters)
                 self._news = table.to_pandas()
             else:

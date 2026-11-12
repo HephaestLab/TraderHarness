@@ -10,6 +10,7 @@ from pathlib import Path
 import pandas as pd
 
 from traderharness.core.portfolio import Portfolio
+from traderharness.data.dividend_events import action_terms, validated_day_actions
 from traderharness.paths import dataset_dir
 
 logger = logging.getLogger(__name__)
@@ -29,8 +30,15 @@ class DividendManager:
         path = self._dir / "dividends.parquet"
         if path.exists():
             self._dividends = pd.read_parquet(path)
-            if "ex_date" in self._dividends.columns:
-                self._dividends["ex_date"] = pd.to_datetime(self._dividends["ex_date"]).dt.date
+            for column in ("ex_date", "ann_date", "record_date", "report_date", "implemented_available_at"):
+                if column not in self._dividends:
+                    continue
+                try:
+                    dates = pd.to_datetime(self._dividends[column], format="mixed", errors="raise")
+                except (ValueError, TypeError) as error:
+                    raise ValueError(f"分红数据 {column} 包含无效日期，需核验") from error
+                if column == "ex_date":
+                    self._dividends[column] = dates.dt.date
             logger.info("Dividends loaded: %d rows", len(self._dividends))
         else:
             logger.warning("dividends.parquet not found at %s", path)
@@ -41,18 +49,24 @@ class DividendManager:
             return []
 
         actions = []
-        today_events = self._dividends[self._dividends["ex_date"] == current_date]
+        today_events = self._dividends[
+            (self._dividends["ex_date"] == current_date) & self._dividends["stock_code"].isin(portfolio.positions)
+        ]
+        events = validated_day_actions(today_events)
+        # Independent report-period actions on the same day all use the opening
+        # holding, never shares credited by an earlier action in this loop.
+        base = {code: (pos.quantity, pos.avg_cost * pos.quantity) for code, pos in portfolio.positions.items()}
+        updates = {}
 
-        for _, row in today_events.iterrows():
+        for row in events:
             code = row["stock_code"]
             if code not in portfolio.positions:
                 continue
 
             pos = portfolio.positions[code]
-            original_qty = pos.quantity
-            bonus = float(row.get("bonus_shares", 0) or 0)
-            transfer = float(row.get("transfer_shares", 0) or 0)
-            cash_div = float(row.get("cash_dividend", 0) or 0)
+            original_qty, total_cost = base[code]
+            bonus, transfer, cash_div, _ = action_terms(row)
+            update = updates.setdefault(code, dict(quantity=original_qty, cash=Decimal(0), avg_cost=pos.avg_cost))
 
             action = {
                 "stock_code": code,
@@ -64,23 +78,20 @@ class DividendManager:
             # Bonus shares + transfer shares (per 10 shares)
             share_ratio = (bonus + transfer) / 10.0
             if share_ratio > 0:
-                new_shares = int(original_qty * share_ratio)
-                pos.quantity += new_shares
+                new_shares = int(original_qty * (Decimal(str(bonus)) + Decimal(str(transfer))) / 10)
+                update["quantity"] += new_shares
                 # Adjust avg_cost to maintain total cost basis
-                if pos.quantity > 0:
-                    total_cost = pos.avg_cost * original_qty
-                    pos.avg_cost = (total_cost / pos.quantity).quantize(
-                        TWO_PLACES, rounding=ROUND_HALF_UP
-                    )
+                if update["quantity"] > 0:
+                    update["avg_cost"] = (total_cost / update["quantity"]).quantize(TWO_PLACES, rounding=ROUND_HALF_UP)
                 action["new_shares"] = new_shares
                 action["share_ratio"] = share_ratio
 
             # Cash dividend (per 10 shares, pre-tax)
             if cash_div > 0:
-                dividend_amount = Decimal(str(cash_div / 10.0 * original_qty)).quantize(
+                dividend_amount = (Decimal(str(cash_div)) * original_qty / 10).quantize(
                     TWO_PLACES, rounding=ROUND_HALF_UP
                 )
-                portfolio.cash += dividend_amount
+                update["cash"] += dividend_amount
                 action["cash_dividend"] = float(dividend_amount)
 
             desc_parts = []
@@ -93,12 +104,22 @@ class DividendManager:
             action["description"] = "、".join(desc_parts)
 
             actions.append(action)
+
+        # All event identities, terms and resulting amounts have now been
+        # checked. A later invalid row cannot leave an earlier partial payment.
+        for code, update in updates.items():
+            pos = portfolio.positions[code]
+            pos.quantity = update["quantity"]
+            pos.avg_cost = update["avg_cost"]
+            portfolio.cash += update["cash"]
+        for action in actions:
+            code = action["stock_code"]
             logger.info(
                 "Corporate action: %s %s (qty %d→%d)",
                 code,
                 action["description"],
-                original_qty,
-                pos.quantity,
+                action["original_quantity"],
+                portfolio.positions[code].quantity,
             )
 
         return actions

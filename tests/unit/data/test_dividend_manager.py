@@ -13,16 +13,18 @@ from traderharness.data.dividend_manager import DividendManager
 
 @pytest.fixture
 def sample_dividends(tmp_path: Path) -> Path:
-    df = pd.DataFrame({
-        "stock_code": ["000001", "000001", "600519", "300750"],
-        "ann_date": ["2024-03-01", "2024-06-01", "2024-05-01", "2024-05-01"],
-        "bonus_shares": [0.0, 2.0, 0.0, 5.0],
-        "transfer_shares": [0.0, 3.0, 0.0, 0.0],
-        "cash_dividend": [2.28, 1.5, 27.99, 0.0],
-        "ex_date": ["2024-03-15", "2024-06-15", "2024-05-20", "2024-05-20"],
-        "record_date": ["2024-03-14", "2024-06-14", "2024-05-19", "2024-05-19"],
-        "progress": ["实施", "实施", "实施", "实施"],
-    })
+    df = pd.DataFrame(
+        {
+            "stock_code": ["000001", "000001", "600519", "300750"],
+            "ann_date": ["2024-03-01", "2024-06-01", "2024-05-01", "2024-05-01"],
+            "bonus_shares": [0.0, 2.0, 0.0, 5.0],
+            "transfer_shares": [0.0, 3.0, 0.0, 0.0],
+            "cash_dividend": [2.28, 1.5, 27.99, 0.0],
+            "ex_date": ["2024-03-15", "2024-06-15", "2024-05-20", "2024-05-20"],
+            "record_date": ["2024-03-14", "2024-06-14", "2024-05-19", "2024-05-19"],
+            "progress": ["实施", "实施", "实施", "实施"],
+        }
+    )
     path = tmp_path / "dividends.parquet"
     df.to_parquet(path, index=False)
     return tmp_path
@@ -39,6 +41,23 @@ class TestDividendManagerLoad:
         mgr = DividendManager(dataset_dir=tmp_path)
         mgr.load()
         assert mgr._dividends.empty
+
+    def test_mixed_iso_date_precision_loads(self, tmp_path):
+        rows = [_versioned_action(), _versioned_action("000002")]
+        for field in ("ex_date", "ann_date", "record_date", "report_date"):
+            rows[1][field] += " 00:00:00"
+        pd.DataFrame(rows).to_parquet(tmp_path / "dividends.parquet", index=False)
+        manager = DividendManager(tmp_path)
+        manager.load()
+        assert manager._dividends.ex_date.tolist() == [date(2026, 5, 28)] * 2
+
+    @pytest.mark.parametrize("field", ["ex_date", "ann_date", "record_date", "report_date"])
+    def test_invalid_date_is_not_silently_coerced(self, tmp_path, field):
+        pd.DataFrame([_versioned_action(**{field: "broken-date"})]).to_parquet(
+            tmp_path / "dividends.parquet", index=False
+        )
+        with pytest.raises(ValueError, match="分红"):
+            DividendManager(tmp_path).load()
 
 
 class TestCashDividend:
@@ -139,3 +158,94 @@ class TestNonExDate:
 
         actions = mgr.process_day(date(2024, 3, 14), portfolio)
         assert len(actions) == 0
+
+
+def _versioned_action(code="000001", period="2025-12-31", **values):
+    return (
+        dict(
+            stock_code=code,
+            report_date=period,
+            ann_date="2026-05-15",
+            ex_date="2026-05-28",
+            record_date="2026-05-27",
+            progress="实施",
+            bonus_shares=0.0,
+            transfer_shares=0.0,
+            cash_dividend=3.1,
+        )
+        | values
+    )
+
+
+def _manager_portfolio(tmp_path, rows):
+    pd.DataFrame(rows).to_parquet(tmp_path / "dividends.parquet", index=False)
+    manager = DividendManager(tmp_path)
+    manager.load()
+    portfolio = Portfolio(Decimal("100000"))
+    portfolio.buy("000001", "stock", Decimal("10"), 1000, date(2026, 5, 1))
+    return manager, portfolio
+
+
+def test_same_identified_event_alias_is_executed_once(tmp_path):
+    manager, portfolio = _manager_portfolio(tmp_path, [_versioned_action(), _versioned_action(ann_date="2026-05-20")])
+    before = portfolio.cash
+    assert len(manager.process_day(date(2026, 5, 28), portfolio)) == 1
+    assert portfolio.cash - before == Decimal("310.00")
+
+
+@pytest.mark.parametrize("second_cash", [3.1, 12.5])
+def test_two_report_period_actions_use_same_original_holding(tmp_path, second_cash):
+    manager, portfolio = _manager_portfolio(
+        tmp_path,
+        [
+            _versioned_action(transfer_shares=1),
+            _versioned_action(period="2026-03-31", cash_dividend=second_cash, transfer_shares=2),
+        ],
+    )
+    before = portfolio.cash
+    actions = manager.process_day(date(2026, 5, 28), portfolio)
+    assert len(actions) == 2
+    assert [a["original_quantity"] for a in actions] == [1000, 1000]
+    assert portfolio.cash - before == Decimal(str((3.1 + second_cash) * 100)).quantize(Decimal(".01"))
+    assert portfolio.positions["000001"].quantity == 1300
+    assert portfolio.positions["000001"].avg_cost == Decimal("7.69")
+
+
+@pytest.mark.parametrize(
+    "second",
+    [
+        _versioned_action("000002", cash_dividend=4),
+        _versioned_action("000002", period=None),
+    ],
+)
+def test_conflicting_or_unknown_duplicates_block_all_mutation(tmp_path, second):
+    manager, portfolio = _manager_portfolio(
+        tmp_path,
+        [
+            _versioned_action(),
+            _versioned_action("000002", period=second["report_date"]),
+            second,
+        ],
+    )
+    portfolio.buy("000002", "other", Decimal("10"), 1000, date(2026, 5, 1))
+    before = portfolio.cash
+    with pytest.raises(ValueError, match="分红"):
+        manager.process_day(date(2026, 5, 28), portfolio)
+    assert portfolio.cash == before
+    assert portfolio.positions["000001"].quantity == 1000
+    assert portfolio.positions["000002"].quantity == 1000
+
+
+def test_unknown_events_for_unheld_stock_do_not_block_valid_held_actions(tmp_path):
+    manager, portfolio = _manager_portfolio(
+        tmp_path,
+        [
+            _versioned_action(),
+            _versioned_action("000002", period=None),
+            _versioned_action("000002", period=None, cash_dividend=4),
+        ],
+    )
+    before = portfolio.cash
+    actions = manager.process_day(date(2026, 5, 28), portfolio)
+    assert len(actions) == 1 and actions[0]["stock_code"] == "000001"
+    assert portfolio.cash - before == Decimal("310.00")

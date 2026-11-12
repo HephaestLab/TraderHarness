@@ -3,6 +3,25 @@ import { describe, expect, it } from "vitest";
 import { EquityChart } from "./EquityChart";
 
 describe("EquityChart", () => {
+  it("shows one observation as a point without suggesting an earlier growth curve", () => {
+    const { container } = render(<EquityChart series={[{
+      label: "Account", color: "#48d597", values: [["初始资金", 1_000_000]],
+    }]} />);
+    expect(container.querySelector('path[fill^="url(#"]')).not.toBeInTheDocument();
+    expect(container.querySelector('.chart-single-point')).toBeInTheDocument();
+    expect(screen.getByText('1 个观测点')).toBeInTheDocument();
+  });
+  it("keeps a flat account visible and puts initial capital before settlement dates", () => {
+    const { container } = render(<EquityChart series={[{
+      label: "Account", color: "#48d597",
+      values: [["初始资金", 100_000], ["2025-09-15", 100_000]],
+    }]} />);
+    const points = container.querySelector("polyline")!.getAttribute("points")!.split(" ").map(point => point.split(",").map(Number));
+    expect(points[0][0]).toBeLessThan(points[1][0]);
+    expect(points[0][1]).toBeGreaterThan(40);
+    expect(points[0][1]).toBeLessThan(240);
+    expect(points[1][1]).toEqual(points[0][1]);
+  });
   it("renders agent and benchmark series with an accessible chart", () => {
     const { container } = render(
       <EquityChart
@@ -94,4 +113,5 @@ describe("EquityChart", () => {
     expect(container.querySelectorAll(".trade-marker.buy")).toHaveLength(1);
     expect(container.querySelectorAll(".trade-marker.sell")).toHaveLength(1);
   });
+
 });

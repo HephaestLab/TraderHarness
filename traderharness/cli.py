@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 
 import click
@@ -12,6 +13,41 @@ from traderharness import __version__
 from traderharness._hashseed import ensure_fixed_hash_seed
 
 load_dotenv()
+
+
+def _cli_execution_policies(
+    replay_player=None,
+    *,
+    security_resolution_policy: str | None = None,
+    phase_input_policy: str | None = None,
+) -> dict[str, str]:
+    """Keep recording declarations authoritative before creating any agent."""
+    from traderharness.agents.execution_policy import resolve_recording_policies
+
+    kwargs = {
+        "saved_config": {
+            "security_resolution_policy": security_resolution_policy,
+            "phase_input_policy": phase_input_policy,
+        },
+        "creating_new": replay_player is None,
+    }
+    if replay_player is not None:
+        manifest = getattr(replay_player, "manifest", None)
+        if manifest is not None:
+            kwargs["manifest"] = manifest.to_dict()
+        else:
+            kwargs["cassette_meta"] = replay_player.execution_policy_declarations
+    try:
+        return resolve_recording_policies(**kwargs)
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
+
+
+def _persisted_cli_policies(policies: dict[str, str]) -> dict[str, str]:
+    """Do not add new fields to the original legacy replay result surface."""
+    from traderharness.agents.execution_policy import LEGACY_POLICIES
+
+    return {} if policies == LEGACY_POLICIES else dict(policies)
 
 
 def _replay_provenance(
@@ -69,6 +105,16 @@ def _is_committee(agent) -> bool:
 )
 @click.option("--entity-mask-seed", default=0, type=int, help="Deterministic entity mapping seed")
 @click.option(
+    "--security-resolution-policy",
+    type=click.Choice(["exact_v1", "unmasked_exchange_suffix_v2"]), default=None,
+    help="New runs use the current policy; replay must match its recorded policy",
+)
+@click.option(
+    "--phase-input-policy",
+    type=click.Choice(["recorded_messages_v1", "phase_visible_context_v2"]), default=None,
+    help="New runs include current phase market context; replay follows its recording",
+)
+@click.option(
     "--replay",
     type=click.Path(exists=True, path_type=Path),
     default=None,
@@ -99,12 +145,16 @@ def run(
     entity_mask_seed: int,
     replay: Path | None,
     record_replay: Path | None,
+    security_resolution_policy: str | None = None,
+    phase_input_policy: str | None = None,
 ):
     """Run a backtest with the specified agent card."""
     import asyncio
     from datetime import date
     from decimal import Decimal
     from pathlib import Path
+
+    import yaml
 
     from traderharness.config.llm_settings import resolve_llm_credentials
     from traderharness.results import (
@@ -130,8 +180,16 @@ def run(
 
     from traderharness.agents.tool_agent import CONTRACT_VERSION
 
-    replay_player = ReplayPlayer(replay) if replay is not None and not replay_is_bundle else None
-    bundle_player = ScopedReplayPlayer(replay) if replay_is_bundle else None
+    try:
+        replay_player = ReplayPlayer(replay) if replay is not None and not replay_is_bundle else None
+        bundle_player = ScopedReplayPlayer(replay) if replay_is_bundle else None
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
+    policies = _cli_execution_policies(
+        bundle_player or replay_player,
+        security_resolution_policy=security_resolution_policy,
+        phase_input_policy=phase_input_policy,
+    )
     if bundle_player is not None:
         mask_dates = bundle_player.manifest.mask_dates
         mask_entities = bundle_player.manifest.mask_entities
@@ -142,11 +200,12 @@ def run(
         ReplayRecorder(
             prompt_contract_version=CONTRACT_VERSION,
             entity_mask_style="opaque",
+            **policies,
         )
         if record_replay is not None and not record_is_bundle
         else None
     )
-    bundle_recorder = ScopedReplayRecorder() if record_is_bundle else None
+    bundle_recorder = ScopedReplayRecorder(**policies) if record_is_bundle else None
     if bundle_player is not None:
         prompt_contract_version = bundle_player.manifest.prompt_contract_version
     elif replay_player is not None:
@@ -156,12 +215,14 @@ def run(
     else:
         prompt_contract_version = None
 
-    # Resolve agent
+    # Resolve agent and freeze the exact strategy definition into artifacts.
+    agent_snapshot = None
     agent_path = Path(agent)
     if agent_path.exists() and agent_path.suffix in (".yaml", ".yml"):
         from traderharness.agents.llm_client import LLMClient
         from traderharness.agents.prompt_agent import PromptAgent
 
+        agent_snapshot = yaml.safe_load(agent_path.read_text(encoding="utf-8")) or {}
         if bundle_player is not None or bundle_recorder is not None:
             agent_obj = PromptAgent(
                 agent_path,
@@ -169,11 +230,10 @@ def run(
                 replay_player=bundle_player,
                 prompt_contract_version=prompt_contract_version,
                 mask_dates=mask_dates,
+                **policies,
             )
         elif replay_player is not None or replay_recorder is not None:
-            import yaml
-
-            agent_config = yaml.safe_load(agent_path.read_text(encoding="utf-8")) or {}
+            agent_config = agent_snapshot
             if agent_config.get("advisors"):
                 raise click.UsageError(
                     "Committee replay with a single-file cassette is not supported; "
@@ -187,9 +247,12 @@ def run(
                 replay_recorder=replay_recorder,
                 replay_player=replay_player,
             )
-            agent_obj = PromptAgent(agent_path, llm_client=llm_override, mask_dates=mask_dates)
+            agent_obj = PromptAgent(
+                agent_path, llm_client=llm_override, mask_dates=mask_dates,
+                prompt_contract_version=prompt_contract_version, **policies,
+            )
         else:
-            agent_obj = PromptAgent(agent_path, mask_dates=mask_dates)
+            agent_obj = PromptAgent(agent_path, mask_dates=mask_dates, **policies)
         agent_id = agent_obj.agent_id
         click.echo(f"Agent (YAML): {agent_obj.name}")
     else:
@@ -207,6 +270,7 @@ def run(
                 click.echo(f"  {c.id} -- {c.name}", err=True)
             raise SystemExit(1)
 
+        agent_snapshot = card.to_dict()
         use_model = model or card.model
         resolved_key, resolved_url = resolve_llm_credentials(use_model)
 
@@ -257,6 +321,8 @@ def run(
             max_window_iterations=card.max_window_iterations,
             require_structured_plan=card.require_structured_plan,
             require_decision_card=card.require_decision_card,
+            decision_card_profile=card.decision_card_profile,
+            strategy_spec=card.strategy_spec,
             require_phase_completion=card.require_phase_completion,
             minimum_holding_days=card.minimum_holding_days,
             research_interval_days=card.research_interval_days,
@@ -268,6 +334,7 @@ def run(
             allowed_tools=card.allowed_tools,
             mask_dates=mask_dates,
             prompt_contract_version=prompt_contract_version,
+            **policies,
         )
         agent_id = card.id
         click.echo(f"Agent (Card): {card.name}")
@@ -283,11 +350,20 @@ def run(
     result_filename = generate_result_filename()
     live_file = RESULTS_DIR / result_filename.replace("_result.json", "_live.jsonl")
     config = {
+        "metrics_contract_version": (
+            bundle_player.manifest.metrics_contract_version
+            if bundle_player is not None
+            else replay_player.metrics_contract_version
+            if replay_player is not None
+            else 2
+        ),
+        "prompt_contract_version": agent_obj.prompt_contract_version,
         "start_date": str(start_date),
         "end_date": str(end_date),
         "initial_cash": cash,
         "model": agent_obj.llm_client.model,
         "agent_id": agent_id,
+        "agent_cards": {agent_id: agent_snapshot} if agent_snapshot is not None else {},
         "mask_dates": mask_dates,
         "mask_entities": mask_entities,
         "entity_mask_seed": entity_mask_seed,
@@ -303,6 +379,7 @@ def run(
             mask_dates=mask_dates,
             anchor=start_date,
         ),
+        **_persisted_cli_policies(policies),
     }
     save_pending(result_filename, config)
 
@@ -365,7 +442,9 @@ def run(
 
         result = asyncio.run(run_and_close_clients())
 
-        benchmark_curve = load_csi300_curve(start_date, end_date, initial_cash)
+        benchmark_curve = load_csi300_curve(
+            start_date, end_date, initial_cash, contract_version=config["metrics_contract_version"]
+        )
         result_data = build_result_document(
             result,
             initial_cash=initial_cash,
@@ -419,13 +498,15 @@ def run(
                     AgentManifestEntry(
                         id=agent_id,
                         name=getattr(agent_obj, "name", agent_id),
-                        model=model or "deepseek-chat",
+                        model=getattr(agent_obj.llm_client, "model", model or ""),
+                        card_snapshot=agent_snapshot,
                         cassette=(f"{executor_scope_id(agent_id, is_committee=_is_committee(agent_obj))}.jsonl"),
                     )
                 ],
                 prompt_contract_version=getattr(agent_obj, "prompt_contract_version", "v1"),
                 created_at=datetime.now(timezone.utc).isoformat(),
                 traderharness_version=th_version,
+                **policies,
             )
             manifest_path = bundle_recorder.save_bundle(record_replay, manifest)
             config["recorded_replay"] = _replay_provenance(
@@ -596,6 +677,16 @@ def masking_ab(
     help="Use one shared run-scoped entity permutation",
 )
 @click.option("--entity-mask-seed", default=0, type=int)
+@click.option(
+    "--security-resolution-policy",
+    type=click.Choice(["exact_v1", "unmasked_exchange_suffix_v2"]), default=None,
+    help="New runs use the current policy; replay must match its recorded policy",
+)
+@click.option(
+    "--phase-input-policy",
+    type=click.Choice(["recorded_messages_v1", "phase_visible_context_v2"]), default=None,
+    help="New runs include current phase market context; replay follows its recording",
+)
 @click.option("--output", type=click.Path(path_type=Path), default=None)
 @click.option(
     "--replay",
@@ -623,6 +714,8 @@ def compare(
     output,
     replay: Path | None,
     record_replay: Path | None,
+    security_resolution_policy: str | None = None,
+    phase_input_policy: str | None = None,
 ):
     """Run independent agents and produce a ranked HTML report."""
     import asyncio
@@ -633,6 +726,8 @@ def compare(
     from datetime import date, datetime, timezone
     from decimal import Decimal
     from pathlib import Path
+
+    import yaml
 
     from traderharness import __version__ as th_version
     from traderharness.agents.agent_card import load_card
@@ -666,8 +761,16 @@ def compare(
             "cannot provide independently scoped cassettes"
         )
 
-    replay_player = ScopedReplayPlayer(replay) if replay is not None else None
-    replay_recorder = ScopedReplayRecorder() if record_replay is not None else None
+    try:
+        replay_player = ScopedReplayPlayer(replay) if replay is not None else None
+    except ValueError as exc:
+        raise click.UsageError(str(exc)) from exc
+    policies = _cli_execution_policies(
+        replay_player,
+        security_resolution_policy=security_resolution_policy,
+        phase_input_policy=phase_input_policy,
+    )
+    replay_recorder = ScopedReplayRecorder(**policies) if record_replay is not None else None
     if replay_player is not None:
         mask_dates = replay_player.manifest.mask_dates
         mask_entities = replay_player.manifest.mask_entities
@@ -676,15 +779,19 @@ def compare(
 
     initial_cash = Decimal(str(cash))
     agents = []
+    agent_snapshots = {}
     for spec in agent_specs:
         path = Path(spec)
+        snapshot = None
         if path.exists() and path.suffix in {".yaml", ".yml"}:
+            snapshot = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
             agent = PromptAgent(
                 path,
                 replay_recorder=replay_recorder,
                 replay_player=replay_player,
                 prompt_contract_version=prompt_contract_version,
                 mask_dates=mask_dates,
+                **policies,
             )
         else:
             card = load_card(spec)
@@ -720,6 +827,8 @@ def compare(
                 max_window_iterations=card.max_window_iterations,
                 require_structured_plan=card.require_structured_plan,
                 require_decision_card=card.require_decision_card,
+                decision_card_profile=card.decision_card_profile,
+                strategy_spec=card.strategy_spec,
                 require_phase_completion=card.require_phase_completion,
                 minimum_holding_days=card.minimum_holding_days,
                 research_interval_days=card.research_interval_days,
@@ -731,8 +840,11 @@ def compare(
                 allowed_tools=card.allowed_tools,
                 mask_dates=mask_dates,
                 prompt_contract_version=prompt_contract_version,
+                **policies,
             )
+            snapshot = card.to_dict()
         agents.append(agent)
+        agent_snapshots[agent.agent_id] = snapshot
     ids = [agent.agent_id for agent in agents]
     if len(ids) != len(set(ids)):
         raise click.UsageError("agent IDs must be unique")
@@ -796,6 +908,7 @@ def compare(
                     id=agent.agent_id,
                     name=getattr(agent, "name", agent.agent_id),
                     model=getattr(agent.llm_client, "model", ""),
+                    card_snapshot=agent_snapshots.get(agent.agent_id),
                     cassette=(f"{executor_scope_id(agent.agent_id, is_committee=_is_committee(agent))}.jsonl"),
                 )
                 for agent in agents
@@ -811,6 +924,7 @@ def compare(
             thinking=thinking_meta,
             created_at=datetime.now(timezone.utc).isoformat(),
             traderharness_version=th_version,
+            **policies,
         )
         manifest_path = replay_recorder.save_bundle(record_replay, manifest)
         click.echo(f"Replay bundle: {record_replay}")
@@ -821,8 +935,9 @@ def compare(
         ]
     else:
         _pending_audit_artifacts = None
-    benchmark_curve = load_csi300_curve(start_date, end_date, initial_cash)
-    comparison = compare_multi_agents(engine_result, initial_cash, benchmark_curve)
+    metrics_contract = replay_player.manifest.metrics_contract_version if replay_player is not None else 2
+    benchmark_curve = load_csi300_curve(start_date, end_date, initial_cash, contract_version=metrics_contract)
+    comparison = compare_multi_agents(engine_result, initial_cash, benchmark_curve, contract_version=metrics_contract)
     frame = comparison.to_dataframe()
     ranks = {agent_id: index + 1 for index, (agent_id, _) in enumerate(comparison.ranking)}
     frame.insert(0, "Rank", frame["Agent"].map(ranks))
@@ -879,9 +994,11 @@ def compare(
                 "entity_mask_style": (
                     replay_player.manifest.entity_mask_style if replay_player is not None else "opaque"
                 ),
+                "agent_cards": agent_snapshots,
                 "comparison": rows,
                 "behavior": behavior,
                 "agent_runs": agent_runs,
+                **_persisted_cli_policies(policies),
             },
             ensure_ascii=False,
             indent=2,
@@ -922,8 +1039,6 @@ def compare(
 @click.option("--max-findings", type=click.IntRange(min=1), default=100, show_default=True)
 def audit(artifacts: tuple[Path, ...], json_output: Path | None, max_findings: int):
     """Audit masked JSON, JSONL, or Parquet ARTIFACTS for leakage."""
-    import json
-
     from traderharness.audit import audit_artifacts
 
     report = audit_artifacts(artifacts, max_findings=max_findings)
@@ -934,6 +1049,86 @@ def audit(artifacts: tuple[Path, ...], json_output: Path | None, max_findings: i
     click.echo(payload)
     if not report["passed"]:
         raise SystemExit(1)
+
+
+@main.group("agent")
+def agent_group():
+    """Create and validate Agent Cards."""
+
+
+@agent_group.command("create")
+@click.argument(
+    "source",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+)
+@click.option("--force", is_flag=True, help="Replace an existing user Agent Card with the same id")
+def create_agent_card(source: Path, force: bool):
+    """Validate and install an Agent Card from JSON or YAML SOURCE."""
+    import yaml
+
+    from traderharness.agents.agent_card import save_card, validate_card_data
+    from traderharness.paths import agents_dir
+
+    try:
+        text = source.read_text(encoding="utf-8")
+        payload = json.loads(text) if source.suffix.lower() == ".json" else yaml.safe_load(text)
+        card = validate_card_data(payload)
+    except (OSError, json.JSONDecodeError, yaml.YAMLError, ValueError) as exc:
+        raise click.ClickException(f"Agent Card validation failed: {exc}") from exc
+
+    destination = agents_dir() / f"{card.id}.json"
+    if destination.exists() and not force:
+        raise click.ClickException(f"Agent Card '{card.id}' already exists; pass --force to replace the user card")
+    path = save_card(card, storage_dir=agents_dir())
+    click.echo(
+        json.dumps(
+            {"created": True, "agent_id": card.id, "path": str(path)},
+            ensure_ascii=False,
+        )
+    )
+
+
+@main.command("review")
+@click.argument(
+    "result_file",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+)
+@click.option("--agent", "agent_id", default=None, help="Limit the evidence pack to one Agent id")
+@click.option("--output", type=click.Path(dir_okay=False, path_type=Path), default=None)
+def review_result(result_file: Path, agent_id: str | None, output: Path | None):
+    """Build a bounded evidence pack for Codex strategy and performance review."""
+    from traderharness.result_review import build_review_pack
+
+    try:
+        document = json.loads(result_file.read_text(encoding="utf-8"))
+        pack = build_review_pack(
+            document,
+            source_file=str(result_file.resolve()),
+            agent_id=agent_id,
+        )
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        raise click.ClickException(f"Could not build result review: {exc}") from exc
+    payload = json.dumps(pack, ensure_ascii=False, indent=2, default=str)
+    if output is None:
+        click.echo(payload)
+        return
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(payload, encoding="utf-8")
+    click.echo(json.dumps({"created": True, "output": str(output)}, ensure_ascii=False))
+
+
+@main.command("share")
+@click.argument("result_file", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--output", required=True, type=click.Path(file_okay=False, path_type=Path))
+def share_result(result_file: Path, output: Path):
+    """Create an audited offline HTML/Markdown result summary and ZIP."""
+    from traderharness.result_share import export_share_package
+
+    try:
+        result = export_share_package(result_file, output)
+    except (ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(json.dumps(result, ensure_ascii=False))
 
 
 @main.group("export")
@@ -1011,10 +1206,10 @@ def data_download(dataset: str | None, full_dataset: bool, force: bool):
 @data.command("update")
 @click.option(
     "--only",
-    default="daily,5min,valuation,fundamentals,dividends,announcements,news,benchmark",
+    default="daily,5min,valuation,fundamentals,fundamentals_summary,dividends,announcements,news,benchmark",
     help=(
-        "Comma-separated: daily,5min,valuation,fundamentals,dividends,"
-        "announcements,news,benchmark"
+        "Comma-separated: daily,5min,valuation,fundamentals,fundamentals_summary,"
+        "dividends,announcements,news,benchmark"
     ),
 )
 @click.option("--since", type=click.DateTime(formats=["%Y-%m-%d"]), default=None)
@@ -1022,36 +1217,12 @@ def data_download(dataset: str | None, full_dataset: bool, force: bool):
 @click.option("--dry-run", is_flag=True, help="Show watermarks without network or writes")
 def data_update(only: str, since, end, dry_run: bool):
     """Incrementally update canonical local datasets from upstream sources."""
-    from traderharness.data.update_providers import (
-        Baostock5MinProvider,
-        BaostockCsi300Provider,
-        BaostockDailyProvider,
-        BaostockDividendsProvider,
-        BaostockFundamentalsProvider,
-        BaostockValuationProvider,
-        CascadingMinuteProvider,
-        ClsNewsProvider,
-        CninfoAnnouncementsProvider,
-        Eastmoney5MinProvider,
-    )
-    from traderharness.data.updater import DataUpdater, UpdatePlan
+    from traderharness.data.management import production_updater
+    from traderharness.data.updater import UpdatePlan
     from traderharness.paths import dataset_dir
 
     selected = {item.strip() for item in only.split(",") if item.strip()}
-    updater = DataUpdater(
-        dataset_dir(),
-        daily_provider=BaostockDailyProvider(),
-        min5_provider=CascadingMinuteProvider(
-            Eastmoney5MinProvider(cache_dir=dataset_dir() / ".update_cache" / "eastmoney_5min"),
-            Baostock5MinProvider(),
-        ),
-        valuation_provider=BaostockValuationProvider(),
-        fundamentals_provider=BaostockFundamentalsProvider(),
-        dividends_provider=BaostockDividendsProvider(),
-        announcements_provider=CninfoAnnouncementsProvider(),
-        news_provider=ClsNewsProvider(),
-        benchmark_provider=BaostockCsi300Provider(),
-    )
+    updater = production_updater(dataset_dir())
     result = updater.update(
         only=selected,
         since=since.date() if since else None,
@@ -1077,10 +1248,7 @@ def data_status():
         click.echo(f"  {name:13} {watermark or 'missing'}")
     pipeline = status.get("pipeline") or {}
     if pipeline:
-        click.echo(
-            f"Latest pipeline: {pipeline.get('status', 'unknown')} "
-            f"({pipeline.get('run_id', 'unknown')})"
-        )
+        click.echo(f"Latest pipeline: {pipeline.get('status', 'unknown')} ({pipeline.get('run_id', 'unknown')})")
 
 
 @data.command("doctor")
@@ -1172,13 +1340,20 @@ def ui(host: str, port: int, allow_public: bool):
     except ImportError as exc:
         raise click.ClickException("Web dependencies missing. Install traderharness[ui].") from exc
     click.echo(f"TraderHarness UI: http://{host}:{port}")
-    uvicorn.run(
+    from traderharness.codex.runtime import run_server
+
+    config = uvicorn.Config(
         "traderharness.server.app:create_app",
         factory=True,
         host=host,
         port=port,
     )
+    run_server(uvicorn.Server(config), sockets=None)
 
+
+from traderharness.codex.cli import codex  # noqa: E402
+
+main.add_command(codex)
 
 if __name__ == "__main__":
     main()

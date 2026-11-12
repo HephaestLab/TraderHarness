@@ -1,18 +1,18 @@
 ---
-seo_title: Agent 炒股如何回测？A 股 AI / LLM 交易 Agent 回测框架 | TraderHarness
-description: TraderHarness 是面向 A 股的 AI / LLM 交易 Agent 回测框架，提供严格时点数据、日期与实体掩码、5 分钟渐进撮合、指纹回放和完整轨迹审计。
+seo_title: 用 Codex 验证交易策略：回测、逐笔复盘与优化 | TraderHarness
+description: TraderHarness 让 Codex 把自然语言策略变成冻结版本，在 A 股历史数据上回测、逐笔复盘并比较改进方案。独立 Skill 入口，保留遮罩、重放与证据。
 lang: zh-CN
 ---
 
-# TraderHarness
+# 把交易想法交给 Codex，再用证据验证
 
-**抗数据污染的 LLM 交易 Agent 回测环境——也是建立在每一次运行之上的轨迹训练数据合成器。**
+用自然语言描述入场、退出和仓位规则，让 Codex 创建策略版本，在真实 A 股历史数据中执行，再检查每笔交易、收益和回撤。想改进策略时，保留基线和改版，用预先划分的独立区间验证。
 
-它为 LLM 提供一个历史有效的 A 股市场、一套受控的研究工具，以及由环境托管的账户。Agent 可以调查研究、执行 Python 分析、修正论点，并通过唯一可审计的下单路径完成交易。
+TraderHarness 是开源的本地研究环境。Codex 负责决策；TraderHarness 控制时钟、可见数据、模拟账户和撮合，保存可重放的证据。独立 Skill 使用已有 Codex 账户，无需另外配置模型 API Key。新增流程当前提供源码与本地验收包，尚未随公开 PyPI 1.1.0 发布。
 
 如果你正在搜索 **“Agent 炒股如何回测”**：可信的做法不是把整段 K 线交给模型，而是用历史时钟限制每一个数据出口，在决策后才揭示可成交价格，并记录模型、工具、订单和成交的完整证据。阅读[《Agent 炒股如何回测？AI / LLM 股票交易 Agent 回测指南》](guides/agent-stock-backtesting.md)。
 
-[Agent 炒股回测指南](guides/agent-stock-backtesting.md){ .md-button .md-button--primary }
+[从 Codex Skill 开始](codex-skill.md){ .md-button .md-button--primary }
 [一键体验 Masked vs Unmasked →](masking-ab-showcase.md){ .md-button }
 [安装并运行](quickstart.md){ .md-button }
 [在 GitHub 查看](https://github.com/HephaestLab/TraderHarness){ .md-button }

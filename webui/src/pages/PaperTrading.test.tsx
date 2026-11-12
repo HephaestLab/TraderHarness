@@ -1,5 +1,5 @@
 import { MemoryRouter, Route, Routes } from "react-router-dom";
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api";
 import type { AgentCard, PaperSession } from "../types";
@@ -123,7 +123,7 @@ describe("PaperTrading", () => {
       </MemoryRouter>,
     );
 
-    expect(await screen.findByText("多 Agent 每日模拟盘")).toBeInTheDocument();
+    expect(await screen.findByText("单日模拟")).toBeInTheDocument();
     expect(await screen.findByText("¥ 1,025,000")).toBeInTheDocument();
     expect(screen.getAllByText("+2.50%")).toHaveLength(2);
     expect(screen.getByText(/限流 0 · 缺失 0/)).toBeInTheDocument();
@@ -167,7 +167,7 @@ describe("PaperTrading", () => {
         <Routes><Route path="/paper" element={<PaperTrading />} /></Routes>
       </MemoryRouter>,
     );
-    await screen.findByText("多 Agent 每日模拟盘");
+    await screen.findByText("单日模拟");
     const valueAgent = (await screen.findAllByRole("button", { name: /价值猎手/ }))
       .find((button) => button.hasAttribute("aria-pressed"))!;
     expect(valueAgent).toHaveAttribute("aria-pressed", "true");
@@ -178,5 +178,49 @@ describe("PaperTrading", () => {
     expect(mockedApi.startPaper).toHaveBeenCalledWith(expect.objectContaining({
       agent_ids: [card.id, secondCard.id],
     }));
+  });
+
+  it('renders the actual data preparation clock message in the event stream', async () => {
+    render(<MemoryRouter initialEntries={['/paper?session=paper-1']}><PaperTrading /></MemoryRouter>);
+    await screen.findByText('单日模拟');
+    await act(async () => {
+      FakeWebSocket.instances[0].onmessage?.({data: JSON.stringify({sequence:30,type:'paper_clock',data:{state:'preparing_data',message:'正在补齐截至 2026-09-24 的日线与基准'}})});
+    });
+    expect(screen.getByText('正在补齐截至 2026-09-24 的日线与基准')).toBeInTheDocument();
+  });
+
+  it("ignores an old session response after switching accounts", async () => {
+    let resolveFirst!: (value: PaperSession) => void;
+    const first = new Promise<PaperSession>((resolve) => { resolveFirst = resolve; });
+    const second: PaperSession = { ...session, id: "paper-2", status: "running", agents: undefined, account: { cash: 900000, equity: 900000, return_pct: -10 } };
+    mockedApi.paperSessions.mockResolvedValue([session, second]);
+    mockedApi.paperSession.mockImplementation((id) => id === "paper-1" ? first : Promise.resolve(second));
+    render(<MemoryRouter initialEntries={["/paper?session=paper-1"]}><PaperTrading /></MemoryRouter>);
+    fireEvent.change(await screen.findByLabelText("切换模拟盘"), { target: { value: "paper-2" } });
+    expect(await screen.findByText("¥ 900,000")).toBeInTheDocument();
+    await act(async () => { resolveFirst(session); });
+    expect(screen.getByText("¥ 900,000")).toBeInTheDocument();
+    expect(screen.queryByText("¥ 1,025,000")).not.toBeInTheDocument();
+    mockedApi.cancelPaper.mockResolvedValue({ id: second.id, status: "cancelling" });
+    fireEvent.click(screen.getByRole("button", { name: "安全停止" }));
+    expect(mockedApi.cancelPaper).toHaveBeenCalledWith("paper-2");
+  });
+
+  it("shows a failed stop and allows retrying without an unhandled rejection", async () => {
+    mockedApi.paperSession.mockResolvedValue({ ...session, status: "running" });
+    mockedApi.cancelPaper.mockRejectedValue(new Error("停止请求失败，请重试"));
+    render(<MemoryRouter initialEntries={["/paper?session=paper-1"]}><PaperTrading /></MemoryRouter>);
+    fireEvent.click(await screen.findByRole("button", { name: "安全停止" }));
+    expect(await screen.findByText("停止请求失败，请重试")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "安全停止" })).toBeEnabled();
+  });
+
+  it("recovers polling after a temporary failure even without socket events", async () => {
+    mockedApi.paperSession.mockRejectedValueOnce(new Error("暂时断线"))
+      .mockResolvedValue({ ...session, status: "done" });
+    render(<MemoryRouter initialEntries={["/paper?session=paper-1"]}><PaperTrading /></MemoryRouter>);
+    expect(await screen.findByText("暂时断线")).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByText("¥ 1,025,000")).toBeInTheDocument(), { timeout: 4500 });
+    expect(screen.queryByText("暂时断线")).not.toBeInTheDocument();
   });
 });

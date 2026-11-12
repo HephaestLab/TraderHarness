@@ -31,6 +31,8 @@ class PromptAgent(ToolAgent):
         replay_player: Any | None = None,
         prompt_contract_version: str | None = None,
         mask_dates: bool | None = None,
+        security_resolution_policy: str | None = None,
+        phase_input_policy: str | None = None,
     ):
         path = Path(config_path)
         if not path.exists():
@@ -93,4 +95,6 @@ class PromptAgent(ToolAgent):
             compact_prompt=compact_prompt,
             committee=committee,
             prompt_contract_version=prompt_contract_version,
+            security_resolution_policy=security_resolution_policy,
+            phase_input_policy=phase_input_policy,
         )

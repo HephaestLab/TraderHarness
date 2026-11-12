@@ -388,13 +388,32 @@ async def handle_place_order(params: dict, ctx: ToolContext) -> dict:
             )
         if original_stop <= 0 or confirmation_level <= 0 or expected_holding_days <= 0:
             return {"success": False, "error": "结构化持仓计划的价格和持有期必须大于0"}
-        if execution_price is not None and original_stop >= float(execution_price):
+        strict_equality_allowed = (
+            getattr(ctx, "tool_contract_version", None) in {"v9", "v10", "v11", "v12", "v13"}
+            and params.get("protective_comparator", "price_lte") == "price_lt"
+        )
+        stop_already_triggered = execution_price is not None and (
+            original_stop > float(execution_price)
+            if strict_equality_allowed else original_stop >= float(execution_price)
+        )
+        if stop_already_triggered:
             return {
                 "success": False,
-                "error": "多头仓位的 original_structural_stop 必须低于当前成交价",
+                "error": (
+                    "严格 price_lt 保护的 original_structural_stop 不能高于当前成交价"
+                    if strict_equality_allowed else "多头仓位的 original_structural_stop 必须低于当前成交价"
+                ),
             }
 
-    if action == "buy" and ctx.require_decision_card and was_new_position:
+    evidence_snapshot = None
+    general_decision = getattr(ctx, "decision_card_profile", "narrative") == "general"
+    if ctx.require_decision_card and general_decision:
+        from traderharness.tools.decision_evidence import validate_general_decision
+
+        decision_error, evidence_snapshot = validate_general_decision(params.get("decision_card"), ctx)
+        if decision_error:
+            return decision_error
+    elif action == "buy" and ctx.require_decision_card and was_new_position:
         decision_error = _validate_decision_card(params.get("decision_card"))
         if decision_error:
             return decision_error
@@ -417,7 +436,7 @@ async def handle_place_order(params: dict, ctx: ToolContext) -> dict:
         )
         if evidence_error:
             return evidence_error
-        if execution_price is not None and float(execution_price) < confirmation_level:
+        if ctx.require_structured_plan and execution_price is not None and float(execution_price) < confirmation_level:
             return _semantic_card_rejection(
                 "当前成交价尚未达到 confirmation_level；确认条件未触发，不得提前入场"
             )
@@ -503,6 +522,9 @@ async def handle_place_order(params: dict, ctx: ToolContext) -> dict:
 
     # 4. 同步到 ToolContext
     trade = result["trade"]
+    if ctx.require_decision_card and general_decision:
+        trade["decision_card"] = copy.deepcopy(params["decision_card"])
+        trade["decision_evidence_snapshot"] = evidence_snapshot
     ctx.trade_results.append(trade)
     ctx.traded_today.add(code)
 
@@ -533,7 +555,7 @@ async def handle_place_order(params: dict, ctx: ToolContext) -> dict:
                     stock_code=code,
                     side="sell",
                     quantity=0,
-                    comparator="price_lte",
+                    comparator=params.get("protective_comparator", "price_lte"),
                     trigger_price=Decimal(str(params["original_structural_stop"])),
                     reasoning=f"原始结构止损：{params['exit_condition']}",
                     created_phase=window,

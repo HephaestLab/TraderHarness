@@ -46,6 +46,51 @@ def _make_ctx(positions=None, daily_data=None) -> ToolContext:
 
 
 class TestExecuteCodeBasic:
+    def test_sandbox_import_blocker_does_not_block_web_server_threads(self):
+        import threading
+
+        from traderharness.tools.sandbox import _ImportBlocker
+
+        blocker = _ImportBlocker()
+        assert blocker.find_spec("traderharness.codex.web_progress") is not None
+        assert blocker.find_module("traderharness.codex.web_progress") is blocker
+        external = []
+        thread = threading.Thread(target=lambda: external.extend([
+            blocker.find_spec("traderharness.codex.web_progress"),
+            blocker.find_module("traderharness.codex.web_progress"),
+        ]))
+        thread.start()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+        assert external == [None, None]
+
+    @pytest.mark.asyncio
+    async def test_deadline_checks_do_not_trace_every_pandas_implementation_line(self, monkeypatch):
+        from traderharness.tools import sandbox
+
+        # A deterministic work budget models tracing cost, independent of CPU speed.
+        ticks = 0
+
+        def clock():
+            nonlocal ticks
+            ticks += 1
+            return ticks / 1000
+
+        monkeypatch.setattr(sandbox.time, "monotonic", clock)
+        monkeypatch.setattr(sandbox, "SANDBOX_TIMEOUT", 1)
+        ctx = _make_ctx()
+        result = await handle_execute_code(
+            {
+                "code": (
+                    "import pandas as pd\n"
+                    "df = pd.DataFrame({'code': ['a', 'b'] * 500, 'value': range(1000)})\n"
+                    "result = int(df.groupby('code')['value'].sum().sum())"
+                )
+            },
+            ctx,
+        )
+        assert result.get("result") == 499500, result
+
     @pytest.mark.asyncio
     async def test_simple_print(self):
         ctx = _make_ctx()
@@ -79,6 +124,15 @@ class TestExecuteCodeBasic:
         assert "ZeroDivisionError" in result["error"]
 
     @pytest.mark.asyncio
+    async def test_v8_traceback_is_portable_and_preserves_agent_line(self):
+        ctx = _make_ctx()
+        ctx.tool_contract_version = "v8"
+        result = await handle_execute_code({"code": "x = 1\ny = 0\nresult = x / y"}, ctx)
+        assert 'File "<agent_code>", line 3' in result["error"]
+        assert "ZeroDivisionError: division by zero" in result["error"]
+        assert "sandbox.py" not in result["error"]
+
+    @pytest.mark.asyncio
     async def test_daily_call_limit_is_enforced(self):
         ctx = _make_ctx()
         ctx.sandbox_max_calls_per_day = 2
@@ -110,6 +164,47 @@ class TestExecuteCodeBasic:
 
 
 class TestExecuteCodeWithAPI:
+    @pytest.mark.asyncio
+    async def test_v8_sandbox_egress_keeps_intraday_clock_without_synthetic_calendar(self):
+        from traderharness.core.masking import DateMasker
+
+        ctx = _make_ctx()
+        ctx.tool_contract_version = "v8"
+        ctx.current_phase = "open_window"
+        ctx._current_sub_window = "open_1"
+        ctx.date_masker = DateMasker(ctx.current_date, strict_calendar_text=True)
+        bars = pd.DataFrame({"datetime": pd.to_datetime(["2024-03-05 09:40:00"]), "close": [12.0]})
+        ctx.window_minutes = {"600519": bars}
+        output = await handle_execute_code(
+            {
+                "code": (
+                    "from traderharness_api import market\n"
+                    "bars = market.get_kline_5min('600519')\n"
+                    "print(bars['datetime'].iloc[-1])\n"
+                    "result = {'clock': str(bars['datetime'].iloc[-1]), 'hour': int(bars['datetime'].dt.hour.iloc[-1])}"
+                )
+            },
+            ctx,
+        )
+        assert output["result"] == {"clock": "D+0 09:40:00", "hour": 9}
+        assert "2000-01-01" not in output["stdout"]
+        assert bars["datetime"].iloc[0] == pd.Timestamp("2024-03-05 09:40:00")
+
+    def test_v8_all_daily_matches_legacy_point_in_time_values_and_cannot_mutate_source(self):
+        from traderharness.agents.sandbox.api import MarketAPI
+
+        ctx = _make_ctx()
+        ctx.preloaded_daily["600000"] = ctx.preloaded_daily["600519"].copy()
+        ctx.preloaded_daily["600000"].loc[1, "close"] = float("nan")
+        ctx.tool_contract_version = "v7"
+        expected = MarketAPI(ctx).get_all_daily(days=3)
+        ctx.tool_contract_version = "v8"
+        actual = MarketAPI(ctx).get_all_daily(days=3)
+        pd.testing.assert_frame_equal(actual, expected)
+        assert actual["date"].max() < ctx.current_date
+        actual.loc[:, "close"] = 0
+        assert ctx.preloaded_daily["600519"]["close"].iloc[0] == 1805
+
     @pytest.mark.asyncio
     async def test_import_market_api(self):
         ctx = _make_ctx()

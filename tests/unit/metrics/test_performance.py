@@ -20,6 +20,19 @@ def _make_curve(start: date, days: int, start_val: float, end_val: float):
 
 
 class TestCalculateMetrics:
+    def test_first_day_loss_counts_from_initial_capital(self):
+        curve = [(date(2024, 3, 14), Decimal("984600")), (date(2024, 3, 15), Decimal("990000"))]
+        metrics = calculate_metrics(curve, Decimal("1000000"), [])
+        assert metrics.max_drawdown_pct == 1.54
+        assert metrics.max_consecutive_loss_days == 1
+        legacy = calculate_metrics(curve, Decimal("1000000"), [], contract_version=1)
+        assert legacy.max_drawdown_pct == 0
+
+    def test_first_settlement_is_one_return_period_not_a_new_starting_balance(self):
+        metrics = calculate_metrics([(date(2024, 3, 14), Decimal("900"))], Decimal("1000"), [])
+        assert metrics.max_drawdown_pct == 10
+        assert metrics.max_consecutive_loss_days == 1
+
     def test_positive_return(self):
         curve = _make_curve(date(2024, 1, 2), 100, 1000000, 1100000)
         m = calculate_metrics(curve, Decimal("1000000"), [])
@@ -44,7 +57,7 @@ class TestCalculateMetrics:
     def test_max_consecutive_loss_days(self):
         curve = [(date(2024, 1, i), Decimal(str(1000000 - i * 1000))) for i in range(1, 8)]
         m = calculate_metrics(curve, Decimal("1000000"), [])
-        assert m.max_consecutive_loss_days == 6
+        assert m.max_consecutive_loss_days == 7
 
     def test_win_rate(self):
         trades = [

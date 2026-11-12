@@ -30,16 +30,18 @@ class EntityMasker:
         seed: int | str = 0,
         enabled: bool = True,
         style: str = "permutation",
+        safe_egress: bool = False,
+        preserve_quantities: bool = False,
     ) -> None:
         self.enabled = enabled
+        self.safe_egress = safe_egress
+        self.preserve_quantities = preserve_quantities
         if style not in {"permutation", "opaque"}:
             raise ValueError("entity mask style must be 'permutation' or 'opaque'")
         self.style = style
         normalized = sorted({str(code).zfill(6) for code in codes})
         self._real_to_masked = (
-            self._build_opaque_mapping(normalized, seed)
-            if style == "opaque"
-            else self._build_mapping(normalized, seed)
+            self._build_opaque_mapping(normalized, seed) if style == "opaque" else self._build_mapping(normalized, seed)
         )
         self._masked_to_real = {masked: real for real, masked in self._real_to_masked.items()}
 
@@ -51,9 +53,7 @@ class EntityMasker:
         # aliases are loaded for hallucination scrubbing.
         self._sanitize_alias_to_code = dict(self._alias_to_code)
         if sanitize_aliases is not None:
-            self._sanitize_alias_to_code.update(
-                self._build_alias_to_code({}, sanitize_aliases)
-            )
+            self._sanitize_alias_to_code.update(self._build_alias_to_code({}, sanitize_aliases))
             # Registry display names always win for sanitize lookups too.
             for code, name in self._names.items():
                 if name and name != code:
@@ -62,22 +62,12 @@ class EntityMasker:
         self._alias_re = self._compile_alias_re(self._alias_to_code)
         self._sanitize_re = self._compile_alias_re(self._sanitize_alias_to_code)
         code_patterns = sorted((re.escape(c) for c in normalized), key=len, reverse=True)
-        self._code_re = (
-            re.compile(r"(?<!\d)(?:" + "|".join(code_patterns) + r")(?!\d)")
-            if code_patterns
-            else None
-        )
+        self._code_re = re.compile(r"(?<!\d)(?:" + "|".join(code_patterns) + r")(?!\d)") if code_patterns else None
         self._template_re = re.compile(r"\{\{C(\d{6})\}\}")
         self._neutral_re = re.compile(r"公司-([A-Z]+-[A-Z0-9]+|\d{6})")
-        masked_code_patterns = sorted(
-            (re.escape(c) for c in self._masked_to_real), key=len, reverse=True
-        )
+        masked_code_patterns = sorted((re.escape(c) for c in self._masked_to_real), key=len, reverse=True)
         self._masked_code_re = (
-            re.compile(
-                r"(?<![A-Za-z0-9-])(?:"
-                + "|".join(masked_code_patterns)
-                + r")(?![A-Za-z0-9-])"
-            )
+            re.compile(r"(?<![A-Za-z0-9-])(?:" + "|".join(masked_code_patterns) + r")(?![A-Za-z0-9-])")
             if masked_code_patterns
             else None
         )
@@ -193,9 +183,7 @@ class EntityMasker:
         if not re.fullmatch(r"\d{1,6}", text):
             return []
         suffix = text.zfill(6)
-        return sorted(
-            masked for masked in self._masked_to_real if masked.endswith("-" + suffix)
-        )
+        return sorted(masked for masked in self._masked_to_real if masked.endswith("-" + suffix))
 
     def mask_name(self, real_code: str) -> str:
         """Return a neutral label tied to the run-scoped masked code."""
@@ -220,9 +208,7 @@ class EntityMasker:
         # that residual identity only on the live sanitization pass. A valid
         # in-universe neutral label always contains a code in _masked_to_real.
         return self._neutral_re.sub(
-            lambda match: (
-                match.group(0) if match.group(1) in self._masked_to_real else "外部公司"
-            ),
+            lambda match: match.group(0) if match.group(1) in self._masked_to_real else "外部公司",
             text,
         )
 
@@ -245,6 +231,16 @@ class EntityMasker:
         text = value
         neutral_values: list[str] = []
         template_values: list[str] = []
+        opaque_values: list[str] = []
+
+        if self.safe_egress and self.style == "opaque" and self._masked_code_re is not None:
+
+            def hold_opaque(match):
+                token = f"\ufff4{len(opaque_values)}\ufff5"
+                opaque_values.append(match.group(0))
+                return token
+
+            text = self._masked_code_re.sub(hold_opaque, text)
 
         def hold_neutral(match: re.Match) -> str:
             if match.group(1) not in self._masked_to_real:
@@ -263,7 +259,20 @@ class EntityMasker:
         # Replace codes first. Alias replacements contain the masked code in
         # their neutral label and must not be fed through the permutation again.
         if self._code_re is not None:
-            text = self._code_re.sub(lambda match: str(self.mask_code(match.group(0))), text)
+            def replace_code(match):
+                if self.preserve_quantities:
+                    before, after = match.string[max(0, match.start() - 32):match.start()], match.string[match.end():]
+                    is_decimal = bool(re.search(r"\d\.$", before) or re.match(r"\.\d", after))
+                    has_unit = bool(re.match(r"\s*(?:%|元|万元|亿元|股|手|人民币|CNY|RMB|USD|美元|shares|lots)", after))
+                    has_amount_label = bool(re.search(
+                        r"(?:[¥￥$]|现金|资金|余额|金额|市值|净值|收益|亏损|成交额|成交量|cash|equity|balance|quantity|qty)\s*[：:=]?\s*$",
+                        before, re.IGNORECASE,
+                    ))
+                    if is_decimal or has_unit or has_amount_label:
+                        return match.group(0)
+                return str(self.mask_code(match.group(0)))
+
+            text = self._code_re.sub(replace_code, text)
         if self._alias_re is not None:
             text = self._alias_re.sub(
                 lambda match: self.mask_name(self._alias_to_code[match.group(0)]),
@@ -273,7 +282,9 @@ class EntityMasker:
             text = text.replace(f"\ufff0{index}\ufff1", replacement)
         for index, replacement in enumerate(neutral_values):
             text = text.replace(f"\ufff2{index}\ufff3", replacement)
-        return text
+        for index, replacement in enumerate(opaque_values):
+            text = text.replace(f"\ufff4{index}\ufff5", replacement)
+        return self.sanitize_agent_text(text) if self.safe_egress else text
 
     def mask_df(self, df: pd.DataFrame, code_col: str = "stock_code") -> pd.DataFrame:
         """Return an entity-masked copy of an Agent-facing DataFrame."""
@@ -285,9 +296,7 @@ class EntityMasker:
         for column in out.columns:
             if column == code_col:
                 continue
-            if pd.api.types.is_object_dtype(out[column]) or pd.api.types.is_string_dtype(
-                out[column]
-            ):
+            if pd.api.types.is_object_dtype(out[column]) or pd.api.types.is_string_dtype(out[column]):
                 out[column] = out[column].map(self.mask_text)
         return out
 
@@ -343,9 +352,7 @@ class EntityMasker:
         if isinstance(value, pd.DataFrame):
             out = value.copy()
             for column in out.columns:
-                if pd.api.types.is_object_dtype(out[column]) or pd.api.types.is_string_dtype(
-                    out[column]
-                ):
+                if pd.api.types.is_object_dtype(out[column]) or pd.api.types.is_string_dtype(out[column]):
                     out[column] = out[column].map(self.reveal_text)
             return out
         if isinstance(value, str):
@@ -361,9 +368,7 @@ class EntityMasker:
             if stock_code is not None:
                 normalized_code = str(stock_code).zfill(6)
                 current_name = str(revealed.get(name_key) or "").strip()
-                if normalized_code in self._names and (
-                    not current_name or current_name == normalized_code
-                ):
+                if normalized_code in self._names and (not current_name or current_name == normalized_code):
                     revealed[name_key] = self._names[normalized_code]
             return revealed
         if isinstance(value, list):
@@ -382,8 +387,7 @@ class EntityMasker:
             return self.mask_text(value)
         if isinstance(value, dict):
             return {
-                self.mask_text(key) if isinstance(key, str) else key: self.mask_obj(item)
-                for key, item in value.items()
+                self.mask_text(key) if isinstance(key, str) else key: self.mask_obj(item) for key, item in value.items()
             }
         if isinstance(value, list):
             return [self.mask_obj(item) for item in value]

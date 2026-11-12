@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import threading
 import uuid
 from collections.abc import Callable
@@ -16,6 +17,8 @@ from traderharness.agents.agent_card import load_card
 from traderharness.core.live_feed import FeedEvent
 from traderharness.core.paper_runner import PaperRunConfig, PaperTradingRunner
 from traderharness.paths import agents_dir, dataset_dir, paper_dir
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -43,6 +46,7 @@ class _ManagedPaper:
     last_event: dict[str, Any] | None = None
     agent_states: dict[str, dict[str, Any]] = field(default_factory=dict)
     broadcasts: list[dict[str, Any]] = field(default_factory=list)
+    recovery_warnings: list[str] = field(default_factory=list)
 
     def public(self) -> dict[str, Any]:
         primary = self.agent_states.get(self.agent_id, {})
@@ -68,6 +72,7 @@ class _ManagedPaper:
             "quote_health": self.quote_health,
             "broadcasts": self.broadcasts[-100:],
             "last_event": self.last_event,
+            "recovery_warnings": self.recovery_warnings,
         }
 
 
@@ -146,6 +151,7 @@ class PaperSessionManager:
         with self._lock:
             self._sessions[session_id] = managed
             self._persist_state(managed)
+        runner.feed.set_audit_sink(lambda event: self._append_event(managed, event))
         threading.Thread(
             target=self._pump,
             args=(managed,),
@@ -209,10 +215,11 @@ class PaperSessionManager:
         runner = managed.runner
         while runner.running or not runner.feed.done:
             event = runner.feed.get(timeout=0.1)
-            if event is not None:
+            if event is not None and not runner.feed.has_audit_sink:
                 self._append_event(managed, event)
         for event in runner.feed.drain(max_events=100_000):
-            self._append_event(managed, event)
+            if not runner.feed.has_audit_sink:
+                self._append_event(managed, event)
         with self._lock:
             if runner.error is not None:
                 managed.status = "failed"
@@ -225,7 +232,12 @@ class PaperSessionManager:
                 if state.get("status") not in {"failed", "cancelled"}:
                     state["status"] = managed.status
             managed.clock_state = managed.status
-            self._persist_state(managed)
+            try:
+                self._persist_state(managed)
+            except OSError as exc:
+                managed.status = managed.clock_state = "failed"
+                managed.error = f"无法持久化模拟盘状态：{exc}"
+                logger.exception("Unable to persist terminal paper state %s", managed.id)
 
     def _append_event(self, managed: _ManagedPaper, event: FeedEvent) -> None:
         with self._lock:
@@ -261,12 +273,7 @@ class PaperSessionManager:
                     agent_state["status"] = "running"
             elif event.type == "paper_quote":
                 managed.quote_health = {
-                    "source": data.get("source"),
-                    "missing_codes": data.get("missing_codes", []),
-                    "request_metrics": data.get("request_metrics", {}),
-                    "as_of": data.get("as_of"),
-                    "attention_codes": data.get("attention_codes", []),
-                    "one_minute_bars": data.get("one_minute_bars", 0),
+                    key: value for key, value in data.items() if key not in {"agent_id", "agent_name", "phase"}
                 }
                 if agent_state is not None:
                     agent_state["quote_health"] = dict(managed.quote_health)
@@ -329,12 +336,25 @@ class PaperSessionManager:
                 state = json.loads(state_path.read_text(encoding="utf-8"))
                 events_path = state_path.with_name("events.jsonl")
                 events = []
+                warnings = list(state.get("recovery_warnings") or [])
                 if events_path.is_file():
-                    for line in events_path.read_text(encoding="utf-8").splitlines():
-                        if line.strip():
-                            events.append(json.loads(line))
+                    with events_path.open("rb") as handle:
+                        for line_number, line in enumerate(handle, 1):
+                            if not line.strip():
+                                continue
+                            try:
+                                entry = json.loads(line.decode("utf-8"))
+                                if not isinstance(entry, dict) or entry.get("sequence") != len(events) + 1:
+                                    raise ValueError("non-contiguous event sequence")
+                            except (UnicodeDecodeError, ValueError):
+                                warnings.append(f"事件日志第 {line_number} 行损坏，保留有效前缀与原始文件；审计不完整")
+                                break
+                            events.append(entry)
                 status = str(state.get("status", "failed"))
                 error = state.get("error")
+                if warnings:
+                    status = "failed"
+                    error = warnings[-1]
                 if status in {"running", "cancelling"}:
                     status = "failed"
                     error = "服务重启中断了模拟盘；审计日志已保留，请新建交易日继续运行"
@@ -345,11 +365,7 @@ class PaperSessionManager:
                     agent_ids = [str(item.get("agent_id")) for item in stored_agents if item.get("agent_id")]
                 if not agent_ids:
                     agent_ids = [primary_id]
-                agent_states = {
-                    str(item["agent_id"]): dict(item)
-                    for item in stored_agents
-                    if item.get("agent_id")
-                }
+                agent_states = {str(item["agent_id"]): dict(item) for item in stored_agents if item.get("agent_id")}
                 if primary_id not in agent_states:
                     agent_states[primary_id] = {
                         "agent_id": primary_id,
@@ -377,14 +393,13 @@ class PaperSessionManager:
                     agent_name=str(state.get("agent_name", primary_id)),
                     agent_ids=agent_ids,
                     agent_names={
-                        agent_id: str(agent_states[agent_id].get("agent_name", agent_id))
-                        for agent_id in agent_ids
+                        agent_id: str(agent_states[agent_id].get("agent_name", agent_id)) for agent_id in agent_ids
                     },
                     session_date=str(state["session_date"]),
                     mode=str(state.get("mode", "live")),
                     initial_cash=float(state.get("initial_cash", 1_000_000)),
                     status=status,
-                    clock_state=str(state.get("clock_state", status)),
+                    clock_state=status if status in {"failed", "cancelled"} else str(state.get("clock_state", status)),
                     phase=str(state.get("phase", "pre_market")),
                     events=events,
                     error=error,
@@ -396,6 +411,7 @@ class PaperSessionManager:
                     last_event=state.get("last_event"),
                     agent_states=agent_states,
                     broadcasts=list(state.get("broadcasts") or []),
+                    recovery_warnings=warnings,
                 )
                 self._sessions[managed.id] = managed
                 if status == "failed" and state.get("status") in {"running", "cancelling"}:

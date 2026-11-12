@@ -24,6 +24,8 @@ webui/playwright-report/
 *.log
 .claude/
 test_cache_benchmark/
+# Generated local audit evidence, repair backups, and release staging.
+/outputs/
 
 # local-only source material & run artifacts (not part of the project)
 assets/
@@ -56,6 +58,12 @@ behavioral-cycle/
 README_preview.html
 README_en_preview.html
 
+# Local path hint copied into the Codex plugin cache during development.
+plugins/traderharness/.traderharness-runtime.json
+
+# Codex-generated Agent Card drafts and bounded review packs.
+.codex-work/
+
 # Promotion publishing traces and render intermediates. Keep source assets
 # and the final deliverable, but do not commit browser-session journals,
 # review frames, or superseded encodes.
@@ -65,3 +73,7 @@ promo/replay_mismatch_dump.json
 promo/review/
 promo/out/*
 !promo/out/traderharness-promo.mp4
+
+# Local promotional-video workspaces include external source assets, nested
+# repositories, render caches and review captures; publish them separately.
+/videos/

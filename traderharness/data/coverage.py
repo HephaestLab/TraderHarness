@@ -76,11 +76,7 @@ class DatasetCoverage:
             if not path.is_file():
                 return None
             frame = pd.read_parquet(path, columns=["ctime"])
-            return (
-                datetime.fromtimestamp(int(frame["ctime"].max())).date()
-                if not frame.empty
-                else None
-            )
+            return datetime.fromtimestamp(int(frame["ctime"].max())).date() if not frame.empty else None
         if dataset in {"5min", "1min"}:
             folder = self.root / f"{dataset}_clean"
             files = list(folder.rglob("*.parquet")) if folder.is_dir() else []
@@ -115,10 +111,44 @@ class DatasetCoverage:
         *,
         require_minute: bool = True,
         minute_dataset: str = "5min",
+        validate_minute_integrity: bool = True,
     ) -> dict[str, Any]:
         if start > end:
             raise DataCoverageError("start date cannot be after end date")
         target = self._target_session(end)
+        from traderharness.data.daily_gaps import known_daily_gaps
+
+        gaps = known_daily_gaps(self.root, start, end)
+        if gaps["missing_stock_days"]:
+            raise DataCoverageError(f"daily download has {gaps['missing_stock_days']} known security-session gaps")
+        if require_minute and minute_dataset == "5min":
+            from traderharness.data.minute_conflicts import known_minute_conflicts
+            from traderharness.data.minute_gaps import known_minute_gaps
+
+            try:
+                minute_gaps = known_minute_gaps(self.root, start, end)
+            except (OSError, ValueError) as exc:
+                raise DataCoverageError(f"minute quality gap record cannot be verified: {exc}") from exc
+            if minute_gaps["missing_stock_days"]:
+                raise DataCoverageError(
+                    f"minute candles have {minute_gaps['missing_stock_days']} unresolved quality or coverage gaps"
+                )
+            if known_minute_conflicts(self.root, start, end):
+                raise DataCoverageError("minute candles have unresolved conflicts between sources")
+            if validate_minute_integrity:
+                from traderharness.data.minute_coverage import minute_coverage
+                from traderharness.data.minute_integrity import minute_integrity
+
+                try:
+                    presence = minute_coverage(self.root, start, end)
+                    integrity = minute_integrity(self.root, start, end)
+                except (OSError, ValueError, duckdb.Error) as exc:
+                    raise DataCoverageError(f"minute integrity cannot be verified: {exc}") from exc
+                if presence["missing_stock_days"] or integrity["invalid_minute_stock_days"]:
+                    raise DataCoverageError(
+                        f"minute candles have {presence['missing_stock_days']} missing and "
+                        f"{integrity['invalid_minute_stock_days']} invalid security-session days"
+                    )
         required = ["daily", "benchmark"]
         if require_minute:
             required.append(minute_dataset)
@@ -153,9 +183,7 @@ class DatasetCoverage:
             "start": start.isoformat(),
             "end": end.isoformat(),
             "target_session": target.isoformat(),
-            "watermarks": {
-                name: value.isoformat() if value else None for name, value in watermarks.items()
-            },
+            "watermarks": {name: value.isoformat() if value else None for name, value in watermarks.items()},
             "checked_at": datetime.now().isoformat(timespec="seconds"),
         }
 
@@ -180,10 +208,7 @@ class DatasetCoverage:
                 pipeline = {"status": "invalid"}
         return {
             "root": str(self.root),
-            "watermarks": {
-                name: (value.isoformat() if (value := self.watermark(name)) else None)
-                for name in datasets
-            },
+            "watermarks": {name: (value.isoformat() if (value := self.watermark(name)) else None) for name in datasets},
             "last_incremental_update": metadata.get("last_incremental_update"),
             "pipeline": pipeline,
         }

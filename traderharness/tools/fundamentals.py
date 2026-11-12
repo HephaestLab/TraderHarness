@@ -41,11 +41,11 @@ async def handle_get_fundamentals(params: dict, ctx: ToolContext) -> dict:
     }
     if is_current_contract(getattr(ctx, "tool_contract_version", None)):
         result["units"] = {
-            "roe": "percent",
-            "net_profit_margin": "percent",
-            "gross_margin": "percent",
-            "yoy_net_profit": "percent",
-            "yoy_eps": "percent",
+            "roe": "ratio",
+            "net_profit_margin": "ratio",
+            "gross_margin": "ratio",
+            "yoy_net_profit": "ratio",
+            "yoy_eps": "ratio",
             "net_profit": "CNY",
             "revenue": "CNY",
             "eps_ttm": "CNY_per_share",

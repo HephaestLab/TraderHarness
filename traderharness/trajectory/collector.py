@@ -3,11 +3,30 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass, field
+import math
+from copy import deepcopy
+from dataclasses import asdict, dataclass, field
 from datetime import date
 from pathlib import Path
 
 import pandas as pd
+
+
+def _checkpoint_evidence(value):
+    """Missing research scalars are null; never mutate the executed tool result.
+
+    This applies only to recorded observations/tool evidence. Environment-owned
+    cash, positions and the trajectory reward still use strict checkpoint types.
+    """
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {key: _checkpoint_evidence(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_checkpoint_evidence(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_checkpoint_evidence(item) for item in value)
+    return value
 
 
 @dataclass
@@ -89,6 +108,28 @@ class TrajectoryCollector:
             rec.actions = actions
             rec.reward = reward
             rec.done = done
+
+    def export_state(self) -> dict:
+        return {
+            "days": [{**asdict(record), "observation": _checkpoint_evidence(record.observation)}
+                     for record in self._day_records],
+            "steps": [_checkpoint_evidence(asdict(record)) for record in self._step_records],
+            "current_step": self._current_step,
+        }
+
+    def restore_state(self, state: dict) -> None:
+        days = [DayRecord(**deepcopy(record)) for record in state["days"]]
+        steps = [StepRecord(**deepcopy(record)) for record in state["steps"]]
+        if self._live_file:
+            from traderharness.core.checkpoint import atomic_write
+
+            content = "".join(
+                json.dumps({"agent_id": self.agent_id, **asdict(record)}, ensure_ascii=False, default=str) + "\n"
+                for record in steps
+            )
+            atomic_write(self._live_file, content.encode("utf-8"))
+        self._day_records, self._step_records = days, steps
+        self._current_step = int(state["current_step"])
 
     @property
     def day_records(self) -> list[DayRecord]:

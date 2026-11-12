@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api";
@@ -113,6 +113,35 @@ describe("Results", () => {
     mockedApi.results.mockResolvedValue([]);
   });
 
+  it("keeps fixed-rule recording provenance visible above performance", async () => {
+    const analysis = singleAgentAnalysis();
+    analysis.config = { provenance: { decision_source: "offline_fixed_rule" } };
+    mockedApi.resultAnalysis.mockResolvedValue(analysis);
+    render(<MemoryRouter initialEntries={["/results?file=fixed-rule.json"]}><Results /></MemoryRouter>);
+    expect(await screen.findByText(/以下收益不代表模型策略表现/)).toBeInTheDocument();
+  });
+
+  it("loads full evidence when opening a decisions deep link", async () => {
+    const summary = { ...singleAgentAnalysis(), detail: "summary" as const };
+    const full = { ...singleAgentAnalysis(), detail: "full" as const };
+    mockedApi.resultAnalysis.mockResolvedValueOnce(summary).mockResolvedValue(full);
+    render(<MemoryRouter initialEntries={["/results?file=deep-link.json&tab=decisions"]}><Results /></MemoryRouter>);
+    await waitFor(() => expect(mockedApi.resultAnalysis).toHaveBeenCalledWith("deep-link.json", false, "full"));
+    await waitFor(() => expect(screen.queryByText("正在按需加载完整决策与工具证据…")).not.toBeInTheDocument());
+  });
+
+  it("allows an explicit retry after evidence loading fails without looping requests", async () => {
+    const summary = { ...singleAgentAnalysis(), detail: "summary" as const };
+    const full = { ...singleAgentAnalysis(), detail: "full" as const };
+    mockedApi.resultAnalysis.mockResolvedValueOnce(summary).mockRejectedValueOnce(new Error("暂时无法读取证据")).mockResolvedValue(full);
+    render(<MemoryRouter initialEntries={["/results?file=retry.json&tab=decisions"]}><Results /></MemoryRouter>);
+    const retry = await screen.findByRole("button", { name: "重新加载完整证据" });
+    await waitFor(() => expect(mockedApi.resultAnalysis).toHaveBeenCalledTimes(2));
+    fireEvent.click(retry);
+    await waitFor(() => expect(mockedApi.resultAnalysis).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "重新加载完整证据" })).not.toBeInTheDocument());
+  });
+
   it("shows a ranked comparison overview before per-agent review for multi-agent runs", async () => {
     mockedApi.resultAnalysis.mockResolvedValue(multiAgentAnalysis());
 
@@ -126,7 +155,7 @@ describe("Results", () => {
     const rows = screen.getAllByRole("row").slice(1); // skip header row
     expect(rows[0]).toHaveTextContent("contrarian");
     expect(rows[1]).toHaveTextContent("momentum");
-    expect(screen.getByText(/最佳/)).toHaveTextContent("contrarian");
+    expect(screen.getByText(/区间收益最高/)).toHaveTextContent("contrarian");
 
     fireEvent.click(screen.getAllByRole("button", { name: /逐笔复盘/i })[0]);
 
@@ -140,6 +169,8 @@ describe("Results", () => {
       { date: "2024-03-14", equity: 1_000_000, daily_return_pct: 0, drawdown_pct: 0 },
       { date: "2024-03-15", equity: 1_020_000, daily_return_pct: 2, drawdown_pct: 0 },
     ];
+    analysis.agents.contrarian.vs_benchmark = { benchmark_return_pct: 2, alpha: 2 };
+    analysis.agents.momentum.vs_benchmark = { benchmark_return_pct: 2, alpha: -3 };
     mockedApi.resultAnalysis.mockResolvedValue(analysis);
 
     render(
@@ -155,6 +186,53 @@ describe("Results", () => {
     expect(screen.getByText("-3.00%")).toBeInTheDocument();
   });
 
+  it("uses the recorded full-period benchmark instead of dropping its first day", async () => {
+    const analysis = multiAgentAnalysis();
+    analysis.benchmark.daily = [
+      { date: "2024-03-14", equity: 1_020_000, daily_return_pct: 2, drawdown_pct: 0 },
+      { date: "2024-03-15", equity: 1_030_000, daily_return_pct: 0.98, drawdown_pct: 0 },
+    ];
+    analysis.agents.contrarian.vs_benchmark = { benchmark_return_pct: 3, alpha: 1 };
+    analysis.agents.momentum.vs_benchmark = { benchmark_return_pct: 3, alpha: -4 };
+    mockedApi.resultAnalysis.mockResolvedValue(analysis);
+    render(<MemoryRouter initialEntries={["/results?file=recorded.json"]}><Results /></MemoryRouter>);
+    await screen.findByText("横向排名");
+    expect(screen.getByText("+1.00%")).toBeInTheDocument();
+    expect(screen.getByText("-4.00%")).toBeInTheDocument();
+  });
+
+  it("keeps one-day benchmark performance in the single-agent excess return", async () => {
+    const analysis = singleAgentAnalysis();
+    analysis.trading_days = 1;
+    analysis.agents.momentum.vs_benchmark = { benchmark_return_pct: 1, alpha: -2 };
+    analysis.benchmark.daily = [{ date: "2024-03-14", equity: 1_010_000, daily_return_pct: 1, drawdown_pct: 0 }];
+    mockedApi.resultAnalysis.mockResolvedValue(analysis);
+    render(<MemoryRouter initialEntries={["/results?file=one-day.json"]}><Results /></MemoryRouter>);
+    const label = await screen.findByText("相对 沪深 300");
+    expect(label.parentElement).toHaveTextContent("-2.00%");
+  });
+
+  it("does not treat missing benchmark evidence as a zero return", async () => {
+    mockedApi.resultAnalysis.mockResolvedValue(singleAgentAnalysis());
+    render(<MemoryRouter initialEntries={["/results?file=no-benchmark.json"]}><Results /></MemoryRouter>);
+    const label = await screen.findByText("相对 沪深 300");
+    expect(label.parentElement).toHaveTextContent("—");
+    expect(label.parentElement).toHaveTextContent("缺少同区间基准记录");
+  });
+
+  it("shows equal recorded returns as a tie instead of naming a sole winner", async () => {
+    const analysis = multiAgentAnalysis();
+    analysis.agents.momentum.metrics.total_return_pct = 4;
+    analysis.comparison!.agents[1].total_return_pct = 4;
+    mockedApi.resultAnalysis.mockResolvedValue(analysis);
+    render(<MemoryRouter initialEntries={["/results?file=tied.json"]}><Results /></MemoryRouter>);
+    await screen.findByText("横向排名");
+    expect(screen.getByText("最高收益并列：2 个策略")).toBeInTheDocument();
+    expect(screen.queryByText(/最佳：/)).not.toBeInTheDocument();
+    expect(screen.getAllByText("#1")).toHaveLength(2);
+    expect(screen.queryByText("#2")).not.toBeInTheDocument();
+  });
+
   it("never prefetches the raw artifact; export is a direct download link", async () => {
     mockedApi.resultAnalysis.mockResolvedValue(singleAgentAnalysis());
 
@@ -164,12 +242,41 @@ describe("Results", () => {
       </MemoryRouter>,
     );
 
-    await screen.findByText(/momentum/);
+    await screen.findAllByText(/momentum/);
     // The raw document (potentially tens of MB) must not be fetched on open.
     expect(mockedApi.result).not.toHaveBeenCalled();
     const exportLink = screen.getByRole("link", { name: /导出完整工件/ });
     expect(exportLink).toHaveAttribute("href", "/api/results/20260718_result.json");
     expect(exportLink).toHaveAttribute("download", "20260718_result.json");
+  });
+
+  it("keeps short-run annualization out of the headline metrics", async () => {
+    const analysis = singleAgentAnalysis();
+    analysis.trading_days = 2;
+    analysis.agents.momentum.metrics.annual_return_pct = -100;
+    mockedApi.resultAnalysis.mockResolvedValue(analysis);
+    render(<MemoryRouter initialEntries={["/results?file=20260718_result.json"]}><Results /></MemoryRouter>);
+    await screen.findByText("年化收益");
+    expect(screen.getByText("年化收益").parentElement).toHaveTextContent("样本较短");
+    expect(screen.queryByText("-100.00%")).not.toBeInTheDocument();
+    expect(screen.getByText(/少于 20 个交易日/)).toBeInTheDocument();
+  });
+
+  it("shows Codex-hosted provenance and replay status", async () => {
+    const analysis = singleAgentAnalysis();
+    analysis.config = { decision_provider: "codex_host" };
+    analysis.codex = { run_id: "run-test", action_count: 12, replay_verified: true };
+    mockedApi.resultAnalysis.mockResolvedValue(analysis);
+
+    render(
+      <MemoryRouter initialEntries={["/results?file=20260718_result.json"]}>
+        <Results />
+      </MemoryRouter>,
+    );
+
+    const provenance = await screen.findByRole("status", { name: "Codex 托管决策" });
+    expect(provenance).toHaveTextContent("12 条审计动作");
+    expect(provenance).toHaveTextContent("无模型回放已验证");
   });
 
   it("waits on a running artifact and opens it automatically after persistence", async () => {
@@ -259,7 +366,7 @@ describe("Results", () => {
     expect(mockedApi.resultAnalysis).toHaveBeenCalledTimes(1);
     fireEvent.click(decisionsTab);
 
-    expect(await screen.findByText("按计划建立仓位")).toBeVisible();
+    expect(await within(document.querySelector(".decision-panel") as HTMLElement).findByText("按计划建立仓位")).toBeVisible();
     expect(mockedApi.resultAnalysis).toHaveBeenLastCalledWith(
       "20260718_result.json",
       false,
@@ -301,19 +408,19 @@ describe("Results", () => {
       </MemoryRouter>,
     );
 
-    await screen.findByText(/momentum/);
+    await screen.findAllByText(/momentum/);
     expect(screen.queryByText("横向排名")).not.toBeInTheDocument();
     expect(screen.queryByText(/返回对比总览/)).not.toBeInTheDocument();
   });
 
-  it("shows audited conditional-order state beside the trade ledger", async () => {
+  it.each([['price_lte', '≤'], ['price_lt', '<'], ['price_gte', '≥'], ['price_gt', '>']] as const)("shows %s correctly beside the trade ledger", async (comparator, symbol) => {
     const analysis = singleAgentAnalysis();
     analysis.agents.momentum.conditional_orders = [{
       order_id: "cond-0001",
       stock_code: "600519",
       side: "sell",
       quantity: 0,
-      comparator: "price_lte",
+      comparator,
       trigger_price: 1425,
       status: "triggered",
       reasoning: "structural stop",
@@ -333,7 +440,7 @@ describe("Results", () => {
     fireEvent.click(await screen.findByRole("button", { name: /成交台账 0/ }));
     expect(screen.getByRole("heading", { name: "条件单及版本状态" })).toBeVisible();
     expect(screen.getByText("cond-0001")).toBeVisible();
-    expect(screen.getByText("≤ 1425.00")).toBeVisible();
+    expect(screen.getByText(`${symbol} 1425.00`)).toBeVisible();
     expect(screen.getByText("只可上移的保护价")).toBeVisible();
     expect(screen.getByText("已触发")).toBeVisible();
   });

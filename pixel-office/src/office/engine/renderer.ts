@@ -577,7 +577,9 @@ function drawBubblePlaque(
 // Main render
 // ---------------------------------------------------------------------------
 
-export function renderFrame(
+export { renderStudioFrame as renderFrame } from './studioArt';
+
+export function renderLegacyFrame(
   ctx: CanvasRenderingContext2D,
   canvasWidth: number,
   canvasHeight: number,
@@ -938,16 +940,11 @@ export function renderFrame(
     let rightX = offsetX + mapW - pad;
     for (let i = runContext.agents.length - 1; i >= 0; i--) {
       const agent = runContext.agents[i];
-      const points = sparkPoints(runContext.equity[agent.id]);
-      let pct: number | null = null;
-      if (points && points.length >= 2) {
-        const first = points[0];
-        const last = points[points.length - 1];
-        if (first !== 0) pct = ((last - first) / first) * 100;
-      }
+      const recorded = runContext.returnsPct?.[agent.id];
+      const pct = typeof recorded === "number" && Number.isFinite(recorded) ? recorded : null;
       const text = pct === null
         ? agent.name
-        : `${agent.name} ${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%`;
+        : `${agent.name} ${pct >= 0 ? "+" : ""}${pct.toFixed(2)}%`;
       ctx.fillStyle = pct !== null && pct < 0 ? "#e06060" : agent.color;
       ctx.fillText(text, rightX, textY);
       rightX -= ctx.measureText(text).width + zoom * 3;

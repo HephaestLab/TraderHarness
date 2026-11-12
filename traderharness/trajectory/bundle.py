@@ -30,6 +30,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from traderharness.agents.execution_policy import policy_declarations, resolve_recording_policies
 from traderharness.trajectory.replay import ReplayPlayer, ReplayRecorder
 
 MANIFEST_SCHEMA_VERSION = 2
@@ -120,6 +121,19 @@ class ReplayBundleManifest:
     created_at: str = ""
     traderharness_version: str = ""
     schema_version: int = MANIFEST_SCHEMA_VERSION
+    metrics_contract_version: int = 2
+    security_resolution_policy: str | None = None
+    phase_input_policy: str | None = None
+
+    def __post_init__(self) -> None:
+        _ = self.execution_policy_declarations  # Reject unsupported explicit policies before execution.
+
+    @property
+    def execution_policy_declarations(self) -> dict[str, str]:
+        return policy_declarations({
+            "security_resolution_policy": self.security_resolution_policy,
+            "phase_input_policy": self.phase_input_policy,
+        })
 
     def agent_by_id(self, agent_id: str) -> AgentManifestEntry | None:
         return next((agent for agent in self.agents if agent.id == agent_id), None)
@@ -139,6 +153,8 @@ class ReplayBundleManifest:
             "thinking": self.thinking,
             "created_at": self.created_at,
             "traderharness_version": self.traderharness_version,
+            "metrics_contract_version": self.metrics_contract_version,
+            **self.execution_policy_declarations,
         }
 
     @classmethod
@@ -157,6 +173,9 @@ class ReplayBundleManifest:
             created_at=data.get("created_at", ""),
             traderharness_version=data.get("traderharness_version", ""),
             schema_version=data.get("schema_version", MANIFEST_SCHEMA_VERSION),
+            metrics_contract_version=data.get("metrics_contract_version", 1),
+            security_resolution_policy=data.get("security_resolution_policy"),
+            phase_input_policy=data.get("phase_input_policy"),
         )
 
     def save(self, path: str | Path) -> None:
@@ -212,11 +231,33 @@ class ScopedReplayRecorder:
     `save_bundle` persists every scope's cassette plus `manifest.json`.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        security_resolution_policy: str | None = None,
+        phase_input_policy: str | None = None,
+        prompt_contract_version: str | None = None,
+    ) -> None:
         self._recorders: dict[str, ReplayRecorder] = {}
+        self.security_resolution_policy = security_resolution_policy
+        self.phase_input_policy = phase_input_policy
+        self.prompt_contract_version = prompt_contract_version
+        _ = self.execution_policy_declarations
+
+    @property
+    def execution_policy_declarations(self) -> dict[str, str]:
+        return policy_declarations({
+            "security_resolution_policy": self.security_resolution_policy,
+            "phase_input_policy": self.phase_input_policy,
+        })
 
     def recorder_for(self, scope_id: str) -> ReplayRecorder:
-        return self._recorders.setdefault(scope_id, ReplayRecorder())
+        if scope_id not in self._recorders:
+            self._recorders[scope_id] = ReplayRecorder(
+                prompt_contract_version=self.prompt_contract_version,
+                **self.execution_policy_declarations,
+            )
+        return self._recorders[scope_id]
 
     def scope(self, scope_id: str) -> _ScopedRecorderHandle:
         self.recorder_for(scope_id)
@@ -227,6 +268,27 @@ class ScopedReplayRecorder:
         return list(self._recorders.keys())
 
     def save_bundle(self, bundle_dir: str | Path, manifest: ReplayBundleManifest) -> Path:
+        # Validate every scope before writing any new bundle files. Missing
+        # recorder declarations may inherit an explicit recording manifest;
+        # playback deliberately does not make that inference for old bytes.
+        declarations = manifest.execution_policy_declarations
+        resolve_recording_policies(saved_config=self.execution_policy_declarations, manifest=declarations)
+        prepared = []
+        for recorder in self._recorders.values():
+            resolved = resolve_recording_policies(
+                saved_config=recorder.execution_policy_declarations,
+                manifest=declarations,
+            )
+            has_policy = bool(declarations or recorder.execution_policy_declarations)
+            if has_policy and recorder.prompt_contract_version not in {None, manifest.prompt_contract_version}:
+                raise ValueError("Recording prompt contract conflict between manifest and cassette")
+            prepared.append((recorder, resolved if has_policy else {}))
+        for recorder, policies in prepared:
+            if policies:
+                recorder.security_resolution_policy = policies["security_resolution_policy"]
+                recorder.phase_input_policy = policies["phase_input_policy"]
+                if recorder.prompt_contract_version is None:
+                    recorder.prompt_contract_version = manifest.prompt_contract_version
         bundle_dir = Path(bundle_dir)
         agents_dir = bundle_dir / AGENTS_DIRNAME
         agents_dir.mkdir(parents=True, exist_ok=True)
@@ -244,13 +306,42 @@ class ScopedReplayPlayer:
     passed directly as `LLMClient(replay_player=...)` with no wrapper needed.
     """
 
-    def __init__(self, bundle_dir: str | Path) -> None:
+    def __init__(
+        self,
+        bundle_dir: str | Path,
+        *,
+        security_resolution_policy: str | None = None,
+        phase_input_policy: str | None = None,
+    ) -> None:
         self.bundle_dir = Path(bundle_dir)
         manifest_path = self.bundle_dir / MANIFEST_FILENAME
         if not manifest_path.is_file():
             raise FileNotFoundError(f"Replay bundle manifest not found: {manifest_path}")
         self.manifest = ReplayBundleManifest.load(manifest_path)
+        self.execution_policy_declarations = self.manifest.execution_policy_declarations
+        resolved = resolve_recording_policies(
+            saved_config={
+                "security_resolution_policy": security_resolution_policy,
+                "phase_input_policy": phase_input_policy,
+            },
+            manifest=self.execution_policy_declarations,
+        )
+        self.security_resolution_policy = resolved["security_resolution_policy"]
+        self.phase_input_policy = resolved["phase_input_policy"]
         self._players: dict[str, ReplayPlayer] = {}
+        self._validated_players: dict[str, ReplayPlayer] = {}
+        # An invalid later advisor scope must fail before an earlier executor
+        # can consume its first response. Keep consumption tracking separate.
+        for path in sorted((self.bundle_dir / AGENTS_DIRNAME).glob("*.jsonl")):
+            player = ReplayPlayer(path)
+            self._validate_scope_policy(player)
+            self._validated_players[path.stem] = player
+
+    def _validate_scope_policy(self, player: ReplayPlayer) -> None:
+        resolve_recording_policies(
+            manifest=self.execution_policy_declarations,
+            cassette_meta=player.execution_policy_declarations,
+        )
 
     def has_scope(self, scope_id: str) -> bool:
         return (self.bundle_dir / AGENTS_DIRNAME / cassette_filename(scope_id)).is_file()
@@ -262,7 +353,11 @@ class ScopedReplayPlayer:
                 raise FileNotFoundError(
                     f"No recorded cassette for scope '{scope_id}' in bundle {self.bundle_dir}"
                 )
-            self._players[scope_id] = ReplayPlayer(path)
+            player = self._validated_players.get(scope_id)
+            if player is None:
+                player = ReplayPlayer(path)
+                self._validate_scope_policy(player)
+            self._players[scope_id] = player
         return self._players[scope_id]
 
     def assert_all_consumed(self) -> None:

@@ -1,0 +1,531 @@
+/* Task destinations and progressive disclosure. Core account/run facts stay visible. */
+.attention-shell .sidebar {
+  overflow-y: auto;
+}
+.attention-shell .nav {
+  gap: 3px;
+}
+.attention-shell .nav-entry {
+  min-width: 0;
+}
+.attention-shell .nav-divider {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  margin-top: 12px;
+}
+.attention-shell .nav-link {
+  min-height: 40px;
+}
+.attention-shell .mobile-more {
+  display: none;
+}
+.attention-shell .sidebar-footer {
+  padding-top: 20px;
+}
+.attention-shell .page-header {
+  margin-bottom: 20px;
+}
+.attention-shell .page-header h1 {
+  font-size: 25px;
+  letter-spacing: -0.6px;
+  line-height: 1.3;
+}
+.attention-shell .page-header .eyebrow {
+  display: none;
+}
+.attention-shell .page-header p {
+  max-width: 660px;
+  color: var(--muted);
+  font-size: 13px;
+}
+.attention-shell .topbar {
+  min-height: 48px;
+}
+.attention-shell .breadcrumb {
+  font-size: 12px;
+}
+.attention-shell .codex-context-status {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+.attention-shell .button {
+  box-shadow: none;
+}
+.attention-shell .metric {
+  background: transparent;
+  box-shadow: none;
+}
+.task-column,
+.setup-panel {
+  max-width: 800px;
+}
+.attention-shell .data-workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.attention-shell .data-workspace > .panel {
+  padding: 24px;
+}
+.attention-shell .data-check-form .button {
+  margin-top: 8px;
+}
+.progressive-panel {
+  margin: 16px 0;
+  padding: 0;
+  background: transparent;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+}
+.progressive-panel > summary {
+  padding: 14px 16px;
+  font-size: 13px;
+  color: var(--text);
+  cursor: pointer;
+}
+.progressive-panel > summary > span {
+  margin-left: 12px;
+  color: var(--muted);
+  font-weight: 400;
+  font-size: 12px;
+}
+.progressive-panel[open] > summary {
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 14px;
+}
+.progressive-panel > :not(summary) {
+  margin-left: 16px;
+  margin-right: 16px;
+}
+.progressive-panel > :last-child:not(summary) {
+  margin-bottom: 16px;
+}
+.data-workspace > .progressive-panel {
+  margin: 0;
+}
+.data-check-heading {
+  margin-top: 24px;
+}
+.data-check-form {
+  gap: 20px;
+}
+.data-check-form .form-row {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.checked-sources {
+  padding: 12px 0;
+}
+.dashboard-page {
+  max-width: 1140px;
+}
+.dashboard-page .overview-queue {
+  margin: 0 0 24px;
+}
+.dashboard-page .overview-queue-items {
+  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
+}
+.queue-destinations,
+.secondary-actions {
+  display: flex;
+  gap: 18px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.dashboard-recent {
+  padding: 20px;
+}
+.dashboard-recent .result-list {
+  display: block;
+}
+.dashboard-recent .result-list > button {
+  width: 100%;
+}
+.setup-panel {
+  margin: 0;
+  padding: 24px;
+}
+.setup-panel .codex-run-form {
+  max-width: none;
+}
+.codex-run-form .backtest-preflight {
+  padding: 12px 14px;
+  background: transparent;
+}
+.codex-run-form .backtest-preflight ul:empty {
+  display: none;
+}
+.form-method {
+  color: var(--muted);
+  font-size: 12px;
+}
+.form-method summary {
+  cursor: pointer;
+}
+.attention-shell .strategy-tags {
+  margin: 10px 0;
+}
+.strategy-specification {
+  border-top: 1px solid var(--line);
+  padding: 10px 0 0;
+  margin-top: 12px;
+}
+.strategy-specification summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 12px;
+}
+.attention-shell .agent-card dl {
+  margin-top: 12px;
+}
+.attention-shell .agent-card-main > p {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  max-height: none;
+}
+.attention-shell .agent-card-main {
+  padding-bottom: 0;
+}
+.attention-shell .agent-card-actions .button {
+  padding: 7px 10px;
+  font-size: 12px;
+}
+.attention-shell .workspace-stats {
+  gap: 0;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--line);
+}
+.attention-shell .workspace-stats > div {
+  padding: 6px 18px 8px 0;
+  border: 0;
+}
+.attention-shell .workspace-stats strong {
+  font-size: 23px;
+}
+.attention-shell .workspace-stats em {
+  font-size: 11px;
+}
+.attention-shell .action-rail-body {
+  display: flex;
+  flex-direction: column;
+  padding: 16px;
+}
+.attention-shell .action-state.current {
+  padding: 0 0 14px;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--line);
+  border-radius: 0;
+}
+
+.attention-shell .action-agent {
+  background: transparent;
+  min-height: 54px;
+}
+.attention-shell .action-agent small {
+  display: none;
+}
+.attention-shell .action-agent strong {
+  font-size: 12px;
+}
+.attention-shell .action-state p {
+  line-height: 1.6;
+}
+.attention-shell .action-model {
+  border: 0;
+  padding: 0;
+}
+.attention-shell .action-model > summary {
+  cursor: pointer;
+  font-size: 12px;
+  color: var(--muted);
+  padding: 8px 0;
+}
+.attention-shell .action-rail footer {
+  font-size: 10px;
+}
+.office-disclosure .code-office {
+  margin-top: 0;
+}
+.attention-shell .paper-accounts-page .account-tabs-header {
+  margin: 0 0 10px;
+}
+.attention-shell .lr-toolbar {
+  margin-bottom: 12px;
+}
+.idle-run-workspace {
+  max-width: 800px;
+}
+.idle-run-workspace .lp-rail {
+  width: auto;
+}
+.idle-run-workspace .lp-idle-actions {
+  flex-direction: row-reverse;
+  justify-content: flex-end;
+}
+.attention-shell .result-detail {
+  display: flex;
+  flex-direction: column;
+}
+.attention-shell .result-detail > .provenance-disclosure {
+  margin-top: 20px;
+}
+.attention-shell .dossier-metrics {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin-bottom: 16px;
+}
+.attention-shell .dossier-metrics .metric {
+  border: 0;
+  border-right: 1px solid var(--line);
+  border-radius: 0;
+  padding: 12px 18px;
+}
+.attention-shell .dossier-metrics .metric:first-child {
+  padding-left: 0;
+}
+.attention-shell .dossier-metrics .metric:last-child {
+  border: 0;
+}
+.attention-shell .dossier-toolbar {
+  padding: 0 0 12px;
+}
+.extra-performance {
+  margin: 12px 0;
+  border: 0;
+}
+.extra-performance > summary {
+  padding: 8px 0;
+}
+.extra-performance .metric-grid {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+.page-options {
+  position: relative;
+}
+.page-options > summary {
+  list-style: none;
+  cursor: pointer;
+}
+.page-options > summary::-webkit-details-marker {
+  display: none;
+}
+.page-options > summary::after {
+  content: "⌄";
+  margin-left: 8px;
+}
+.page-options-body {
+  position: absolute;
+  z-index: 12;
+  top: calc(100% + 8px);
+  right: 0;
+  width: 248px;
+  padding: 12px;
+  display: grid;
+  gap: 10px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  box-shadow: 0 12px 28px #0006;
+}
+.page-options-body .button {
+  justify-content: flex-start;
+}
+.attention-shell details.compare-callout {
+  display: block;
+  background: transparent;
+  padding: 10px 0;
+  margin-bottom: 14px;
+}
+.compare-callout summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+.compare-callout strong,
+.compare-callout span {
+  display: block;
+  margin-top: 8px;
+}
+.attention-shell details.compare-guide {
+  display: block;
+}
+.settings-categories {
+  display: flex;
+  gap: 24px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 20px;
+  overflow-x: auto;
+}
+.settings-categories button {
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+  white-space: nowrap;
+  padding: 12px 0;
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+}
+.settings-categories button[aria-selected="true"] {
+  color: var(--text);
+  border-color: var(--green);
+}
+.attention-shell [hidden] {
+  display: none !important;
+}
+.destination-dialog {
+  padding: 0;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  width: min(480px, calc(100vw - 28px));
+  max-height: calc(100dvh - 80px);
+}
+.destination-dialog::backdrop {
+  background: #0009;
+}
+.destination-dialog-body {
+  padding: 18px;
+}
+.destination-dialog header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+.destination-dialog h2 {
+  margin: 0;
+  font-size: 18px;
+}
+.destination-dialog nav {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.destination-dialog .nav-link {
+  display: flex;
+  min-height: 44px;
+}
+.destination-dialog .nav-link span {
+  display: inline;
+}
+.attention-shell .destination-dialog .nav-link {
+  text-decoration: none;
+  color: var(--muted);
+}
+.attention-shell .destination-dialog .nav-link.active {
+  color: var(--text);
+  background: #253b35;
+}
+@media (min-width: 761px) {
+  .attention-shell.nav-collapsed .nav-link {
+    justify-content: center;
+  }
+}
+@media (max-width: 760px) {
+  .attention-shell .sidebar {
+    overflow: visible;
+  }
+  .attention-shell .nav {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 0;
+    width: 100%;
+  }
+  .attention-shell .nav-entry {
+    display: none;
+  }
+  .attention-shell .nav-entry.mobile-destination {
+    display: block;
+  }
+  .attention-shell .nav-divider {
+    border: 0;
+    padding: 0;
+    margin: 0;
+  }
+  .attention-shell .mobile-more {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    background: transparent;
+    border: 0;
+    color: var(--muted);
+  }
+  .attention-shell .nav-link {
+    min-height: 54px;
+    padding: 6px 2px;
+    font-size: 11px;
+    gap: 5px;
+  }
+  .attention-shell .page-header h1 {
+    font-size: 23px;
+  }
+  .attention-shell .page-header {
+    margin-bottom: 16px;
+  }
+  .attention-shell .data-workspace > .panel,
+  .attention-shell .setup-panel {
+    padding: 16px;
+  }
+  .progressive-panel > summary > span {
+    display: block;
+    margin: 4px 0 0 16px;
+  }
+  .queue-destinations {
+    gap: 12px;
+  }
+  .attention-shell .dossier-metrics {
+    grid-template-columns: 1fr 1fr;
+  }
+  .attention-shell .dossier-metrics .metric {
+    border: 0;
+    padding: 10px 0;
+  }
+  .attention-shell .workspace-stats > div {
+    padding: 8px 4px 8px 0;
+  }
+  .attention-shell .workspace-stats strong {
+    font-size: 20px;
+  }
+  .settings-categories {
+    gap: 20px;
+  }
+  .destination-dialog .nav-link {
+    flex-direction: row;
+    padding: 10px;
+    font-size: 13px;
+    justify-content: flex-start;
+  }
+}
+
+.attention-shell .lr-phase.is-ended .pulse-dot {
+  animation: none;
+  background: var(--muted);
+  box-shadow: none;
+}
+.daily-setup > .arena-launch {
+  border: 0;
+  background: transparent;
+}
+.daily-observation > summary {
+  padding: 12px 0;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 13px;
+}
+.daily-observation > summary > span {
+  margin-left: 12px;
+  font-size: 12px;
+}
+.showcase-method {
+  margin: 12px 0;
+}
+
+.attention-shell .last-action p {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}

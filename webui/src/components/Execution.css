@@ -1,0 +1,50 @@
+.execution-model-fields { display:grid; grid-template-columns:minmax(0,1.5fr) minmax(130px,1fr); gap:14px; }
+.execution-model-fields label { display:flex; flex-direction:column; gap:8px; min-width:0; }
+.execution-model-fields select { width:100%; min-width:0; }
+.execution-connection { display:flex; align-items:center; gap:10px; flex-wrap:wrap; padding:12px 0; font-size:13px; }
+.execution-connection > span:nth-child(2) { flex:1; min-width:180px; }
+.execution-heading { display:flex; align-items:center; justify-content:space-between; gap:16px; }
+.execution-heading h3 { margin:6px 0; }
+.execution-note { color:var(--muted, #95a4b7); font-size:13px; line-height:1.8; overflow-wrap:anywhere; }
+.execution-note a,.execution-connection a,.executor-notice a { color:#62dab4; text-underline-offset:3px; }
+.execution-model-summary { display:flex; gap:12px; flex-wrap:wrap; margin:14px 0; }
+.execution-model-summary > div { display:flex; flex-direction:column; gap:6px; border:1px solid var(--border, #26354a); border-radius:10px; padding:12px 16px; }
+.execution-model-summary small,.execution-model-summary span { color:var(--muted, #95a4b7); font-size:12px; }
+.execution-job { margin:16px 0; }
+.executor-settings { margin-bottom:24px; }
+.execution-settings-row { display:flex; align-items:center; justify-content:space-between; gap:24px; padding:20px 0; border-top:1px solid var(--border, #26354a); }
+.execution-settings-row p { font-size:13px; line-height:1.7; color:var(--muted, #95a4b7); margin:6px 0 0; }
+.execution-settings-row > .button { flex-shrink:0; }
+.execution-actions { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.executor-task-list > a { display:flex; justify-content:space-between; gap:16px; padding:14px 0; border-bottom:1px solid var(--border, #26354a); color:inherit; font-size:13px; }
+.executor-notifications { position:relative; }
+.executor-notice-popover { position:absolute; right:0; top:calc(100% + 12px); width:400px; max-height:70vh; overflow:auto; z-index:100; background:var(--panel, #101b2c); box-shadow:0 18px 60px #0008; }
+.executor-notice { padding:16px 0; border-top:1px solid var(--border, #26354a); }
+.executor-notice p { line-height:1.7; font-size:13px; overflow-wrap:anywhere; }
+.executor-notice small { color:var(--muted, #95a4b7); display:block; margin:8px 0 12px; }
+.executor-notice.read > strong { color:var(--muted, #95a4b7); }
+.codex-run-form fieldset { min-width:0; padding:14px; border:1px solid var(--border, #26354a); border-radius:10px; margin:0; }
+.codex-run-form legend { padding:0 8px; font-size:13px; }
+.codex-run-form .execution-agent-choice { display:flex; align-items:center; flex-direction:row; gap:10px; padding:8px 0; }
+.execution-agent-choice input { width:16px; height:16px; }
+.account-model-setup { grid-column:1/-1; }
+.codex-run-form .form-row { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+.codex-run-form .button.primary { justify-content:center; width:100%; }
+.codex-run-form label { font-size:13px; letter-spacing:normal; text-transform:none; }
+.execution-strategy-row { display:flex; gap:14px; align-items:flex-end; margin-bottom:16px; }
+.execution-strategy-row > label { flex:1; min-width:0; }
+.execution-strategy-row select { width:100%; }
+@media(max-width:700px) {
+  .execution-model-fields,.codex-run-form .form-row { grid-template-columns:1fr; }
+  .execution-settings-row { align-items:flex-start; flex-direction:column; gap:12px; }
+  .executor-notice-popover { position:fixed; top:64px; right:12px; left:12px; width:auto; max-height:70vh; }
+  .execution-heading { align-items:flex-start; }
+}
+.backtest-preflight { border: 1px solid var(--border, #293846); padding: 16px; border-radius: 8px; }
+.backtest-preflight ul { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap: 10px; list-style: none; padding: 0; margin: 14px 0; }
+.backtest-preflight li { padding: 10px 12px; border: 1px solid var(--border, #293846); border-radius: 6px; min-width: 0; }
+.backtest-preflight li p, .backtest-preflight li small { font-size: 12px; line-height: 1.6; overflow-wrap: anywhere; margin: 5px 0 0; }
+.backtest-preflight li span { font-size: 13px; font-weight: 700; }
+.backtest-preflight .preflight-ready span { color: #59dbaa; }
+.backtest-preflight .preflight-failed { background: #b3444415; border-color: #b85b5b; }
+.backtest-preflight .preflight-failed span { color: #ff9d9d; }

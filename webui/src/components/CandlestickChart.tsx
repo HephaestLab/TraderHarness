@@ -22,12 +22,17 @@ export function CandlestickChart({
   markers: TradeMarker[];
 }) {
   const [hovered, setHovered] = useState<number | null>(null);
+  const [table,setTable]=useState(false);
+  const [range,setRange]=useState(0);
+  const allBars=bars;
+  bars=range?bars.slice(-range):bars;
+  markers=markers.filter(marker=>bars.some(bar=>bar.date===marker.date));
   const dates = useMemo(
     () => [...new Set([...bars.map((bar) => bar.date), ...markers.map((marker) => marker.date)])].sort(),
     [bars, markers],
   );
   if (!bars.length) {
-    return <div className="chart-empty">该证券没有已记录的 K 线证据。</div>;
+    return <div className="chart-empty">暂无可绘图的 K 线数据。</div>;
   }
   const low = Math.min(...bars.map((bar) => bar.low), ...markers.map((marker) => marker.price));
   const high = Math.max(...bars.map((bar) => bar.high), ...markers.map((marker) => marker.price));
@@ -41,6 +46,7 @@ export function CandlestickChart({
 
   return (
     <div className="candlestick-chart">
+      <div className="chart-controls">{[[0,'全部'],[30,'近 30 点']].map(([n,label])=><button key={n} aria-pressed={range===n} onClick={()=>{setRange(Number(n));setHovered(null);}}>{label}</button>)}<button aria-pressed={table} onClick={()=>setTable(!table)}>{table?'显示 K 线':'K 线数据表'}</button><span>{bars.length} / {allBars.length} 个可用观测点</span></div>
       <div className="ohlc-strip" aria-live="polite">
         <span>{formatDate(active?.date)}</span>
         <b>开 {money(active?.open ?? 0)}</b>
@@ -49,7 +55,7 @@ export function CandlestickChart({
         <b>收 {money(active?.close ?? 0)}</b>
         <span>成交量 {(active?.volume ?? 0).toLocaleString("zh-CN")}</span>
       </div>
-      <svg viewBox={`0 0 ${WIDTH} 430`} role="img" aria-label="带买卖标记的 K 线图">
+      {table?<div className="chart-table"><table aria-label="K 线数据表"><thead><tr><th>日期</th><th>开</th><th>高</th><th>低</th><th>收</th><th>成交量</th></tr></thead><tbody>{bars.map(bar=><tr key={bar.date}><td>{formatDate(bar.date)}</td><td>{money(bar.open)}</td><td>{money(bar.high)}</td><td>{money(bar.low)}</td><td>{money(bar.close)}</td><td>{bar.volume.toLocaleString('zh-CN')}</td></tr>)}</tbody></table></div>:<svg viewBox={`0 0 ${WIDTH} 430`} role="img" aria-label="带买卖标记的 K 线图" tabIndex={0} onKeyDown={e=>{if(e.key==='ArrowLeft'||e.key==='ArrowRight'){e.preventDefault();setHovered(i=>Math.max(0,Math.min(bars.length-1,(i ?? bars.length-1)+(e.key==='ArrowLeft'?-1:1))));}}}>
         {[0, 0.25, 0.5, 0.75, 1].map((ratio) => {
           const gridY = PRICE_TOP + ratio * (PRICE_BOTTOM - PRICE_TOP);
           const label = high - ratio * priceRange;
@@ -119,7 +125,7 @@ export function CandlestickChart({
             className="chart-crosshair"
           />
         ) : null}
-      </svg>
+      </svg>}
       <div className="chart-axis">
         <span>{formatDate(dates[0])}</span>
         <span>已记录证据 · 日线 OHLCV</span>

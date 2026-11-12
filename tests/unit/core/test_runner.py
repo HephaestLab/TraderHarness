@@ -147,6 +147,21 @@ class TestBundleMultiAgentReplay:
 
         assert agents[0].prompt_contract_version == CONTRACT_VERSION
 
+    def test_bundle_directory_resolves_entity_mask_style_from_manifest(self, tmp_path):
+        bundle_dir = _make_bundle(tmp_path, ["trend-breakout"])
+        manifest_path = bundle_dir / "manifest.json"
+        manifest = ReplayBundleManifest.load(manifest_path)
+        manifest.entity_mask_style = "opaque"
+        manifest.save(manifest_path)
+        config = RunConfig(
+            start_date=date(2024, 3, 4),
+            end_date=date(2024, 3, 4),
+            agents=[{"id": "trend-breakout"}],
+            replay_path=bundle_dir,
+        )
+
+        assert BacktestRunner(config)._resolved_entity_mask_style() == "opaque"
+
     def test_bundle_missing_agent_scope_raises_file_not_found(self, tmp_path):
         bundle_dir = _make_bundle(tmp_path, ["trend-breakout"])
         config = RunConfig(

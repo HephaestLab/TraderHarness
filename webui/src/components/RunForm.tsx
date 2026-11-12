@@ -6,6 +6,9 @@ import type { AgentCard } from "../types";
 interface RunFormProps {
   agents: AgentCard[];
   multiple?: boolean;
+  initialAgentId?: string | null;
+  initialStartDate?: string | null;
+  initialEndDate?: string | null;
   busy?: boolean;
   onSubmit: (payload: {
     agents: string[];
@@ -18,10 +21,10 @@ interface RunFormProps {
   }) => void;
 }
 
-export function RunForm({ agents, multiple = false, busy, onSubmit }: RunFormProps) {
-  const [selected, setSelected] = useState<string[]>(agents[0] ? [agents[0].id] : []);
-  const [startDate, setStartDate] = useState("2024-03-04");
-  const [endDate, setEndDate] = useState("2024-03-29");
+export function RunForm({ agents, multiple = false, initialAgentId, initialStartDate, initialEndDate, busy, onSubmit }: RunFormProps) {
+  const [selected, setSelected] = useState<string[]>(agents.some(a=>a.id===initialAgentId) ? [initialAgentId!] : agents[0] ? [agents[0].id] : []);
+  const [startDate, setStartDate] = useState(initialStartDate || "2024-03-04");
+  const [endDate, setEndDate] = useState(initialEndDate || "2024-03-29");
   const [seed, setSeed] = useState(42);
   const selectedCards = useMemo(
     () => agents.filter((agent) => selected.includes(agent.id)),

@@ -49,3 +49,8 @@ def llm_cache_dir() -> Path:
 
 def prompt_audit_cache_dir() -> Path:
     return get_home() / "prompt_audit_cache"
+
+
+def codex_dir() -> Path:
+    """Persistent Codex-hosted session, checkpoint, action, and replay artifacts."""
+    return get_home() / "codex"

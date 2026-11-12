@@ -77,10 +77,13 @@ class _BlockingLoader:
 
 
 class _ImportBlocker:
-    """sys.meta_path hook that blocks dangerous imports at runtime."""
+    """Block imports in the sandbox worker without affecting server threads."""
+
+    def __init__(self):
+        self.thread_id = threading.get_ident()
 
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split(".")[0] in BLOCKED_IMPORTS:
+        if threading.get_ident() == self.thread_id and fullname.split(".")[0] in BLOCKED_IMPORTS:
             import importlib.util
 
             return importlib.util.spec_from_loader(fullname, _BlockingLoader())
@@ -88,7 +91,7 @@ class _ImportBlocker:
 
     # Legacy finder protocol, still consulted on Python < 3.12.
     def find_module(self, fullname, path=None):
-        if fullname.split(".")[0] in BLOCKED_IMPORTS:
+        if threading.get_ident() == self.thread_id and fullname.split(".")[0] in BLOCKED_IMPORTS:
             return self
         return None
 
@@ -165,6 +168,7 @@ async def handle_execute_code(params: dict, ctx: ToolContext) -> dict:
     sys.modules["traderharness_api"] = fake_module
 
     blocker = _ImportBlocker()
+    blocker.thread_id = None
     sys.meta_path.insert(0, blocker)
 
     stdout_capture = io.StringIO()
@@ -183,11 +187,29 @@ async def handle_execute_code(params: dict, ctx: ToolContext) -> dict:
 
         exec_globals = build_sandbox_globals(fake_module, ctx.workspace_root)
 
+        def format_error():
+            if getattr(ctx, "tool_contract_version", None) not in {"v8", "v9", "v10", "v11", "v12", "v13"}:
+                return traceback.format_exc()
+            error_type, error, tb = sys.exc_info()
+            agent_frames = [frame for frame in traceback.extract_tb(tb) if frame.filename == "<agent_code>"]
+            return (
+                "Traceback (most recent call last):\n"
+                + "".join(traceback.format_list(agent_frames))
+                + "".join(traceback.format_exception_only(error_type, error))
+            )
+
         def _run():
             nonlocal result_value, error_msg
+            blocker.thread_id = threading.get_ident()
             deadline = time.monotonic() + SANDBOX_TIMEOUT
 
             def _deadline_trace(frame, event, arg):
+                # Library line tracing can make a small vectorized pandas query
+                # exhaust its entire budget. Trace Agent code (including its
+                # callbacks) only; the outer worker join still bounds calls that
+                # stay inside a library and interrupts overdue Python execution.
+                if frame.f_code.co_filename != "<agent_code>":
+                    return None
                 if time.monotonic() > deadline:
                     raise TimeoutError(f"执行超时（{SANDBOX_TIMEOUT}秒限制）")
                 return _deadline_trace
@@ -203,9 +225,9 @@ async def handle_execute_code(params: dict, ctx: ToolContext) -> dict:
                 if any(blocked in str(e) for blocked in BLOCKED_IMPORTS):
                     error_msg = f"禁止导入: {e}。沙箱内不能使用回测框架。"
                 else:
-                    error_msg = traceback.format_exc()
+                    error_msg = format_error()
             except Exception:
-                error_msg = traceback.format_exc()
+                error_msg = format_error()
             finally:
                 sys.settrace(None)
 
@@ -269,6 +291,29 @@ async def handle_execute_code(params: dict, ctx: ToolContext) -> dict:
 
     if not response:
         response["stdout"] = "(no output)"
+
+    if getattr(ctx, "tool_contract_version", None) in {"v8", "v9", "v10", "v11", "v12", "v13"}:
+        # DataFrames keep a neutral date internally so .dt/hour calculations
+        # still work. At the text boundary it is today's clock, not an ancient
+        # observation or an absolute calendar date in an evidence snapshot.
+        date_masker = getattr(ctx, "date_masker", None)
+        entity_masker = getattr(ctx, "entity_masker", None)
+
+        def visible(value):
+            if isinstance(value, str):
+                if date_masker is not None and date_masker.enabled:
+                    value = re.sub(r"(?<!\d)2000-01-01(?=[ T]\d{2}:\d{2})", "D+0", value)
+                    value = date_masker.mask_text(value)
+                if entity_masker is not None:
+                    value = entity_masker.sanitize_agent_text(value)
+                return value
+            if isinstance(value, dict):
+                return {key: visible(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [visible(item) for item in value]
+            return value
+
+        response = visible(response)
 
     # Count executed attempts, not only successful programs.  Otherwise an LLM
     # can retry failing code indefinitely without consuming the configured

@@ -53,7 +53,7 @@ async def handle_manage_conditional_order(params: dict, ctx: ToolContext) -> dic
             if side == "sell" and plan is not None:
                 original = Decimal(str(plan["original_structural_stop"]))
                 trigger = Decimal(str(trigger_price))
-                is_original_hard_stop = comparator == "price_lte" and trigger <= original
+                is_original_hard_stop = comparator in {"price_lte", "price_lt"} and trigger <= original
                 protective = protective or is_original_hard_stop
                 if not is_original_hard_stop:
                     not_before = int(plan["entry_day_index"]) + int(plan["minimum_holding_days"])
@@ -122,6 +122,19 @@ async def handle_list_conditional_orders(params: dict, ctx: ToolContext) -> dict
         return {"error": "无交易总线"}
     status = params.get("status", "active")
     orders = [_visible_order(order, ctx) for order in ctx._bus.list_conditional_orders(status=status)]
+    if getattr(ctx, "tool_contract_version", None) in {"v9", "v10", "v11", "v12", "v13"}:
+        order_id = params.get("order_id")
+        if order_id:
+            orders = [order for order in orders if order["order_id"] == order_id]
+        offset = int(params.get("offset", 0))
+        limit = int(params.get("limit", 5))
+        if offset < 0 or not 1 <= limit <= 5:
+            return {"success": False, "error": "offset 必须非负，limit 必须在 1 至 5 之间"}
+        page = orders[offset:offset + limit]
+        return {
+            "orders": page, "count": len(page), "total": len(orders), "status_filter": status,
+            "offset": offset, "next_offset": offset + len(page) if offset + len(page) < len(orders) else None,
+        }
     result = {"orders": orders}
     if is_current_contract(getattr(ctx, "tool_contract_version", None)):
         result.update({"count": len(orders), "status_filter": status})

@@ -33,6 +33,7 @@ export interface RunContext {
   totalDays: number;
   agents: RunContextAgent[];
   equity: Record<string, Array<[date: string, equity: number]>>;
+  returnsPct?: Record<string, number>;
 }
 
 export interface OfficeState {

@@ -13,9 +13,9 @@ _HAS_FULL_DATA = (
 )
 _HAS_REPLAY = (
     Path(__file__).resolve().parents[2]
-    / "examples"
-    / "replays"
-    / "momentum_dragon_2024-03-14.jsonl"
+    / "traderharness"
+    / "demo"
+    / "fixed_rule_pit_v1.jsonl"
 ).is_file()
 
 
@@ -45,6 +45,6 @@ def test_fastapi_demo_streams_events_and_persists_result():
         detail = client.get(f"/api/results/{state['result_file']}")
         assert detail.status_code == 200
         result = detail.json()
-        # Trade count tracks the bundled momentum_dragon_2024-03-14.jsonl
-        # trajectory; update this expectation when the cassette is re-recorded.
-        assert result["agent_data"]["momentum-dragon"]["metrics"]["total_trades"] == 2
+        assert result["agent_data"]["pit-fixed-policy"]["metrics"]["total_trades"] == 2
+        assert result["config"]["provenance"]["decision_source"] == "offline_fixed_rule"
+        assert result["metadata"]["data_visibility"]["announcements"]["policy"] == "announcement_available_at_v1"

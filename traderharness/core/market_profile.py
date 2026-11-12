@@ -2,11 +2,21 @@
 
 from __future__ import annotations
 
+from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Protocol, runtime_checkable
 
 TWO_PLACES = Decimal("0.01")
 MIN_COMMISSION = Decimal("5.00")
+
+
+def historical_stamp_tax_rate(trade_date: date) -> Decimal:
+    """Sell-side schedule for the supported modern A-share dataset (2008+).
+
+    MOF/STA announcement 2023 No.39 halves the 0.1% rate from 2023-08-28.
+    https://www.mof.gov.cn/jrttts/202308/t20230828_3904235.htm
+    """
+    return Decimal("0.0005") if trade_date >= date(2023, 8, 28) else Decimal("0.001")
 
 
 @runtime_checkable

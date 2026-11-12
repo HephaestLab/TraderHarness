@@ -90,6 +90,48 @@ class FakePaperManager:
         return self.artifacts.get((session_id, name))
 
 
+class FakeCodexWebManager:
+    def __init__(self):
+        self.cancelled = []
+
+    def list_web_runs(self):
+        return [self.get_web_run("run_codex")]
+
+    def get_web_run(self, run_id):
+        if run_id != "run_codex":
+            return None
+        return {
+            "id": run_id,
+            "status": "running",
+            "created_at": "2026-08-26T00:00:00Z",
+            "agents": ["dragon"],
+            "event_count": 2,
+            "decision_provider": "codex_host",
+        }
+
+    def cancel_web_run(self, run_id):
+        if run_id != "run_codex":
+            return False
+        self.cancelled.append(run_id)
+        return True
+
+    async def web_events(self, run_id):
+        if run_id != "run_codex":
+            return
+        yield {
+            "sequence": 1,
+            "type": "phase_change",
+            "ts": 1,
+            "data": {"agent_id": "dragon", "phase": "open_1"},
+        }
+        yield {
+            "sequence": 2,
+            "type": "tool_call",
+            "ts": 2,
+            "data": {"agent_id": "dragon", "tool": "get_kline"},
+        }
+
+
 def _client(tmp_path: Path) -> TestClient:
     dataset = tmp_path / "dataset"
     dataset.mkdir()
@@ -118,7 +160,24 @@ def test_health_and_runtime_status_do_not_expose_secrets(tmp_path, monkeypatch):
 
     assert status["dataset"]["daily"] is True
     assert status["providers"]["deepseek_configured"] is True
+    assert status["providers"]["codex_host_available"] is False
     assert "secret-value" not in json.dumps(status)
+
+
+def test_codex_workbench_advertises_host_without_a_provider_key(tmp_path, monkeypatch):
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    with TestClient(
+        create_app(
+            run_manager=FakeRunManager(),
+            codex_manager=FakeCodexWebManager(),
+            dataset_path=tmp_path / "dataset",
+            results_path=tmp_path / "results",
+            agents_path=tmp_path / "agents",
+        )
+    ) as client:
+        status = client.get("/api/status").json()
+    assert status["providers"]["codex_host_available"] is True
+    assert status["providers"]["deepseek_configured"] is False
 
 
 def test_compiled_react_app_and_spa_routes_are_served(tmp_path):
@@ -166,6 +225,33 @@ def test_agent_card_crud(tmp_path):
         assert updated.json()["name"] == "Trend Agent v2"
         assert client.delete("/api/agents/trend-agent").status_code == 204
         assert client.get("/api/agents").json() == []
+
+
+def test_strategy_versions_api_preserves_parent_and_compares_changes(tmp_path):
+    with _client(tmp_path) as client:
+        first = client.post(
+            "/api/strategies/versions",
+            json={
+                "card_data": {"id": "breakout", "name": "Breakout", "persona": "Buy breakouts"},
+                "hypothesis": "initial hypothesis",
+            },
+        )
+        assert first.status_code == 201
+        parent = first.json()["card"]
+        second = client.post(
+            "/api/strategies/versions",
+            json={
+                "parent_id": parent["id"],
+                "card_data": {"max_position_pct": 20},
+                "hypothesis": "reduce concentration",
+            },
+        )
+        assert second.status_code == 201
+        child = second.json()["card"]
+        comparison = client.get("/api/strategies/compare", params={"left_id": parent["id"], "right_id": child["id"]})
+        assert comparison.json()["changes"] == [{"field": "max_position_pct", "before": 25.0, "after": 20.0}]
+        assert client.get("/api/strategies/" + parent["id"]).json()["card"] == parent
+        assert client.delete("/api/agents/" + parent["id"]).status_code == 409
 
 
 def test_agent_tool_catalog_and_protected_allowlist(tmp_path):
@@ -472,17 +558,11 @@ def test_result_analysis_summary_defers_bulk_evidence_but_keeps_trade_review(tmp
             }
         },
     }
-    (results / "20260717_result.json").write_text(
-        json.dumps(document, ensure_ascii=False), encoding="utf-8"
-    )
+    (results / "20260717_result.json").write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
 
     with client:
-        summary = client.get(
-            "/api/results/20260717_result.json/analysis?detail=summary"
-        ).json()
-        full = client.get(
-            "/api/results/20260717_result.json/analysis?detail=full"
-        ).json()
+        summary = client.get("/api/results/20260717_result.json/analysis?detail=summary").json()
+        full = client.get("/api/results/20260717_result.json/analysis?detail=full").json()
 
     compact_agent = summary["agents"]["agent"]
     assert summary["detail"] == "summary"
@@ -499,9 +579,7 @@ def test_result_analysis_summary_defers_bulk_evidence_but_keeps_trade_review(tmp
     assert full["agents"]["agent"]["tools"][0]["name"] == "place_order"
 
 
-def test_masked_summary_sidecar_skips_expensive_entity_reconstruction(
-    tmp_path, monkeypatch
-):
+def test_masked_summary_sidecar_skips_expensive_entity_reconstruction(tmp_path, monkeypatch):
     import traderharness.server.app as server_app
     from traderharness.results import write_result_analysis_summary
 
@@ -534,9 +612,7 @@ def test_masked_summary_sidecar_skips_expensive_entity_reconstruction(
     monkeypatch.setattr(server_app, "_build_result_entity_revealer", fail_if_called)
 
     with client:
-        response = client.get(
-            "/api/results/20260717_result.json/analysis?detail=summary"
-        )
+        response = client.get("/api/results/20260717_result.json/analysis?detail=summary")
 
     assert response.status_code == 200
     assert response.json()["detail"] == "summary"
@@ -615,9 +691,7 @@ def test_result_analysis_can_reveal_entities_without_mutating_artifact(tmp_path)
 
     with client:
         masked = client.get("/api/results/20260717_result.json/analysis")
-        revealed = client.get(
-            "/api/results/20260717_result.json/analysis?reveal_entities=true"
-        )
+        revealed = client.get("/api/results/20260717_result.json/analysis?reveal_entities=true")
         raw = client.get("/api/results/20260717_result.json")
 
     assert masked.status_code == 200
@@ -724,6 +798,27 @@ def test_start_cancel_and_websocket_event_stream(tmp_path):
         assert client.get("/api/runs/missing").status_code == 404
 
 
+def test_codex_runs_share_the_full_web_workbench_and_event_stream(tmp_path):
+    codex = FakeCodexWebManager()
+    app = create_app(
+        run_manager=FakeRunManager(),
+        codex_manager=codex,
+        dataset_path=tmp_path / "dataset",
+        results_path=tmp_path / "results",
+        agents_path=tmp_path / "agents",
+    )
+    with TestClient(app) as client:
+        runs = client.get("/api/runs").json()
+        assert {item["id"] for item in runs} == {"run-1", "run_codex"}
+        assert client.get("/api/runs/run_codex").json()["decision_provider"] == "codex_host"
+        with client.websocket_connect("/api/runs/run_codex/events") as websocket:
+            assert websocket.receive_json()["type"] == "phase_change"
+            assert websocket.receive_json()["type"] == "tool_call"
+        assert client.delete("/api/runs/run_codex").status_code == 202
+
+    assert codex.cancelled == ["run_codex"]
+
+
 def test_paper_session_crud_validation_and_event_stream(tmp_path):
     paper = FakePaperManager()
     audit = tmp_path / "events.jsonl"
@@ -770,14 +865,10 @@ def test_paper_session_crud_validation_and_event_stream(tmp_path):
         with client.websocket_connect("/api/paper/sessions/paper-1/events") as websocket:
             assert websocket.receive_json()["type"] == "paper_clock"
             assert websocket.receive_json()["type"] == "run_end"
-        artifact = client.get(
-            "/api/paper/sessions/paper-1/artifacts/events.jsonl"
-        )
+        artifact = client.get("/api/paper/sessions/paper-1/artifacts/events.jsonl")
         assert artifact.status_code == 200
         assert artifact.text.strip() == '{"sequence":1}'
-        assert client.get(
-            "/api/paper/sessions/paper-1/artifacts/secret.txt"
-        ).status_code == 400
+        assert client.get("/api/paper/sessions/paper-1/artifacts/secret.txt").status_code == 400
         assert client.delete("/api/paper/sessions/paper-1").status_code == 202
 
     assert paper.started[0].poll_seconds == 60
@@ -800,8 +891,9 @@ def test_demo_endpoint_starts_fixed_masked_replay(tmp_path):
     assert response.status_code == 202
     request = manager.started[0]
     assert request.replay is True
-    assert request.start_date == "2024-03-14"
-    assert request.end_date == "2024-03-14"
+    assert request.agents == ["pit-fixed-policy"]
+    assert request.start_date == "2022-03-14"
+    assert request.end_date == "2022-03-15"
     assert request.mask_dates is True
     assert request.mask_entities is True
     assert request.entity_mask_seed == 42

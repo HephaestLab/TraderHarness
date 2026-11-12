@@ -59,6 +59,30 @@ def test_get_all_daily_includes_change_pct():
     assert a_latest["change_pct"] == pytest.approx((110 - 108) / 108 * 100, abs=0.01)
 
 
+@pytest.mark.parametrize("contract", ["v7", "v13"])
+@pytest.mark.parametrize("method", ["get_all_daily", "get_kline"])
+def test_future_provider_columns_do_not_change_historical_sandbox_daily_view(contract, method):
+    ctx = _ctx()
+    ctx.tool_contract_version = contract
+    for frame in ctx.preloaded_daily.values():
+        frame["amount"] = frame["close"] * frame["volume"]
+
+    def visible():
+        api = MarketAPI(ctx)
+        return api.get_all_daily(days=5) if method == "get_all_daily" else api.get_kline(A, days=5)
+
+    expected = visible()
+    for code, frame in ctx.preloaded_daily.items():
+        future = frame.tail(1).copy()
+        future["date"] = date(2026, 9, 24)
+        future["tradestatus"] = "1"
+        future["provider_observed_at"] = "2026-09-28"
+        ctx.preloaded_daily[code] = pd.concat([frame, future], ignore_index=True)
+
+    pd.testing.assert_frame_equal(visible(), expected)
+    assert "tradestatus" in ctx.preloaded_daily[A]  # Retain internal quality/coverage evidence.
+
+
 def test_get_behavioral_features_returns_unlabeled_point_in_time_table():
     current = date(2024, 5, 1)
     dates = list(pd.bdate_range("2024-01-02", periods=87).date)
@@ -175,6 +199,50 @@ def test_get_stock_price():
     assert quote["stock_code"] == A
     assert quote["close"] == 110.0
     assert "change_pct" in quote
+
+
+@pytest.mark.parametrize("replay_mode", [False, True])
+def test_suffix_policy_matches_bare_sandbox_view_without_revealing_future(replay_mode):
+    ctx = _ctx()
+    ctx.security_resolution_policy = "unmasked_exchange_suffix_v2"
+    ctx.replay_mode = replay_mode
+    ctx.preloaded_daily[A] = pd.concat([
+        ctx.preloaded_daily[A],
+        pd.DataFrame({"date": [CURRENT], "open": [9999], "high": [9999],
+                      "low": [9999], "close": [9999], "volume": [1]}),
+    ], ignore_index=True)
+    api = MarketAPI(ctx)
+    assert api.get_stock_price(A + ".SH") == api.get_stock_price(A)
+    assert api.get_stock_price(A + ".SH")["close"] == 110.0
+    pd.testing.assert_frame_equal(api.get_kline(A + ".SH"), api.get_kline(A))
+
+
+def test_legacy_sandbox_suffix_remains_unavailable():
+    api = MarketAPI(_ctx())
+    assert "error" in api.get_stock_price(A + ".SH")
+    assert api.get_kline(A + ".SH").empty
+
+
+@pytest.mark.parametrize("style", ["opaque", "permutation"])
+def test_suffix_policy_preserves_native_masked_sandbox_boundary(style):
+    ctx = _ctx()
+    ctx.entity_masker = EntityMasker([A, B], style=style, seed=7)
+    api = MarketAPI(ctx)
+    for code in (A + ".SH", ctx.entity_masker.mask_code(A)):
+        ctx.security_resolution_policy = "exact_v1"
+        legacy_quote, legacy_bars = api.get_stock_price(code), api.get_kline(code)
+        ctx.security_resolution_policy = "unmasked_exchange_suffix_v2"
+        assert api.get_stock_price(code) == legacy_quote
+        pd.testing.assert_frame_equal(api.get_kline(code), legacy_bars)
+
+
+def test_suffix_policy_does_not_reveal_future_only_loaded_security():
+    ctx = _ctx()
+    ctx.security_resolution_policy = "unmasked_exchange_suffix_v2"
+    ctx.preloaded_daily[A]["date"] = CURRENT
+    api = MarketAPI(ctx)
+    assert "error" in api.get_stock_price(A + ".SH")
+    assert api.get_kline(A + ".SH").empty
 
 
 def test_portfolio_api_marks_positions_to_latest_visible_price():

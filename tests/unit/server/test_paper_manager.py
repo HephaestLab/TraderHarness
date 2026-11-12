@@ -133,3 +133,35 @@ def test_paper_manager_cancels_cooperatively(tmp_path):
 
     assert manager.cancel(started["id"]) is True
     assert runner.stopped is True
+
+
+def test_truncated_journal_preserves_session_and_marks_audit_incomplete(tmp_path):
+    runner = FakePaperRunner()
+    manager = PaperSessionManager(runner_factory=lambda *args: runner, storage_root=tmp_path)
+    started = manager.start(_request())
+    deadline = time.time() + 2
+    while manager.get(started["id"])["status"] == "running" and time.time() < deadline:
+        time.sleep(0.01)
+    with (tmp_path / started["id"] / "events.jsonl").open("ab") as handle:
+        handle.write(b'{"sequence":7,"type":')
+    restored = PaperSessionManager(storage_root=tmp_path).get(started["id"])
+    assert restored is not None
+    assert restored["event_count"] == 6
+    assert restored["status"] == "failed"
+    assert restored["clock_state"] == "failed"
+    assert restored["recovery_warnings"]
+    assert restored["account"]["equity"] == 1001000
+
+
+def test_restart_clears_running_clock_and_retains_account(tmp_path):
+    runner = FakePaperRunner(complete=False)
+    manager = PaperSessionManager(runner_factory=lambda *args: runner, storage_root=tmp_path)
+    started = manager.start(_request())
+    deadline = time.time() + 2
+    while manager.get(started["id"])["event_count"] < 5 and time.time() < deadline:
+        time.sleep(0.01)
+    restored = PaperSessionManager(storage_root=tmp_path).get(started["id"])
+    assert restored["status"] == "failed"
+    assert restored["clock_state"] == "failed"
+    assert restored["account"]["equity"] == 1001000
+    manager.cancel(started["id"])

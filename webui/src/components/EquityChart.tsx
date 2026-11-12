@@ -45,35 +45,51 @@ export function EquityChart({
   series,
   markers,
   height,
+  selectedDate,
+  onDateSelect,
 }: {
   series: EquitySeries[];
   markers?: EquityMarker[];
   height?: number;
+  selectedDate?: string;
+  onDateSelect?: (date:string)=>void;
 }) {
   const gradientId = useId();
   const [hovered, setHovered] = useState<number | null>(null);
+  const [range,setRange]=useState(0);
+  const [table,setTable]=useState(false);
+  const [pinned,setPinned]=useState<string>();
   // A single shared date axis keeps multi-series overlays aligned even when
   // one series (e.g. the benchmark) is missing days the others have.
-  const dates = useMemo(
-    () => [...new Set(series.flatMap((item) => item.values.map(([date]) => date)))].sort(),
+  const allDates = useMemo(
+    () => [...new Set(series.flatMap((item) => item.values.filter(([,value])=>Number.isFinite(value)).map(([date]) => date)))].sort((a,b) => a === '初始资金' ? -1 : b === '初始资金' ? 1 : a.localeCompare(b)),
     [series],
   );
+  const dates=range?allDates.slice(-range):allDates;
+  series=series.map(item=>({...item,values:item.values.filter(([date,value])=>Number.isFinite(value)&&dates.includes(date))}));
   const all = series.flatMap((item) => item.values.map(([, value]) => value));
   if (!all.length) return <div className="chart-empty">暂无权益数据</div>;
-  const min = Math.min(...all);
-  const max = Math.max(...all);
-  const range = max - min || 1;
+  const dataMin = Math.min(...all);
+  const dataMax = Math.max(...all);
+  // Cash-only or unchanged accounts still need a legible horizontal curve.
+  const padding = dataMax === dataMin ? Math.max(Math.abs(dataMin) * .01, 1) : 0;
+  const min = dataMin - padding;
+  const max = dataMax + padding;
+  const valueRange = max - min;
   const dateIndex = new Map(dates.map((date, index) => [date, index]));
   const plotWidth = WIDTH - LEFT - RIGHT;
   const x = (date: string) => {
     const index = dateIndex.get(date) ?? 0;
     return dates.length === 1 ? LEFT + plotWidth / 2 : LEFT + (index / (dates.length - 1)) * plotWidth;
   };
-  const y = (value: number) => BOTTOM - ((value - min) / range) * (BOTTOM - TOP);
+  const y = (value: number) => BOTTOM - ((value - min) / valueRange) * (BOTTOM - TOP);
   const ticks = niceTicks(min, max);
 
-  const activeIndex = hovered ?? dates.length - 1;
+  const chosen=onDateSelect?selectedDate:pinned;
+  const chosenIndex=chosen?dates.indexOf(chosen):-1;
+  const activeIndex = Math.min(dates.length-1,hovered ?? (chosenIndex>=0?chosenIndex:dates.length-1));
   const activeDate = dates[activeIndex];
+  const select=(index:number)=>{const date=dates[Math.max(0,Math.min(dates.length-1,index))];setPinned(date);onDateSelect?.(date);};
   const readouts = series.map((item) => {
     const match = item.values.find(([date]) => date === activeDate);
     return { label: item.label, color: item.color, value: match?.[1] };
@@ -91,12 +107,13 @@ export function EquityChart({
     ([date, value]) => `${x(date).toFixed(1)},${y(value).toFixed(1)}`,
   );
   const areaPath =
-    primary && firstPoints.length
-      ? `M ${LEFT} ${BOTTOM} L ${firstPoints.join(" L")} L ${x(primary.values.at(-1)![0]).toFixed(1)} ${BOTTOM} Z`
+    primary && firstPoints.length > 1
+      ? `M ${x(primary.values[0][0]).toFixed(1)} ${BOTTOM} L ${firstPoints.join(" L")} L ${x(primary.values.at(-1)![0]).toFixed(1)} ${BOTTOM} Z`
       : null;
 
   return (
     <div className="equity-chart" style={height ? { height } : undefined}>
+      <div className="chart-controls" aria-label="权益图表控制">{[[0,'全部'],[20,'近 20 点'],[60,'近 60 点']].map(([n,label])=><button key={n} aria-pressed={range===n} onClick={()=>{setRange(Number(n));setHovered(null);}}>{label}</button>)}<button aria-pressed={table} onClick={()=>setTable(!table)}>{table?'显示曲线':'数据表'}</button><label>定位<input aria-label="选择权益日期" type="range" min={0} max={dates.length-1} value={activeIndex} onChange={e=>select(Number(e.target.value))}/></label></div>
       <div className="chart-legend">
         {series.map((item) => (
           <span key={item.label}>
@@ -118,10 +135,13 @@ export function EquityChart({
           </span>
         ))}
       </div>
-      <svg
+      {table?<div className="chart-table"><table aria-label="账户权益数据表"><thead><tr><th>日期</th>{series.map(item=><th key={item.label}>{item.label}</th>)}</tr></thead><tbody>{dates.map(date=><tr key={date}><td><button className="text-action" onClick={()=>{setPinned(date);onDateSelect?.(date);}}>{formatDate(date)}</button></td>{series.map(item=><td key={item.label}>{item.values.find(([day])=>day===date)?.[1].toLocaleString('zh-CN',{maximumFractionDigits:2}) ?? '—'}</td>)}</tr>)}</tbody></table></div>:<svg
         viewBox={`0 0 ${WIDTH} ${HEIGHT}`}
         role="img"
         aria-label="账户权益曲线"
+        tabIndex={0}
+        onKeyDown={event=>{if(event.key==='ArrowLeft'||event.key==='ArrowRight'){event.preventDefault();select(activeIndex+(event.key==='ArrowLeft'?-1:1));}}}
+        onClick={()=>select(activeIndex)}
         onMouseMove={(event) => {
           const rect = event.currentTarget.getBoundingClientRect();
           const relative = (event.clientX - rect.left) / rect.width;
@@ -162,6 +182,10 @@ export function EquityChart({
             vectorEffect="non-scaling-stroke"
           />
         ))}
+        {series.filter(item => item.values.length === 1).map(item => (
+          <circle key={item.label} className="chart-single-point"
+            cx={x(item.values[0][0])} cy={y(item.values[0][1])} r="4" fill={item.color} />
+        ))}
         {plottedMarkers.map((marker, index) => (
           <g key={`${marker.date}-${marker.side}-${index}`} className={`trade-marker ${marker.side}`}>
             <path
@@ -173,7 +197,7 @@ export function EquityChart({
             />
           </g>
         ))}
-        {hovered != null ? (
+        {hovered != null || chosenIndex>=0 ? (
           <g className="chart-crosshair-group">
             <line
               x1={x(activeDate)}
@@ -196,7 +220,7 @@ export function EquityChart({
             )}
           </g>
         ) : null}
-      </svg>
+      </svg>}
       <div className="chart-axis">
         <span>{formatDate(dates[0])}</span>
         <span>{dates.length} 个观测点</span>

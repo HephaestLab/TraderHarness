@@ -198,6 +198,116 @@ class TestBacktestEngine:
         assert all(agent.days_called == [date(2024, 3, 4)] for agent in agents)
 
     @pytest.mark.asyncio
+    async def test_completed_day_checkpoint_matches_uninterrupted_run(self, tmp_path):
+        from traderharness.core.checkpoint import read_checkpoint, write_checkpoint
+
+        class StatefulAgent(DummyAgent):
+            def __init__(self):
+                super().__init__("checkpoint-agent")
+                self.memory = []
+
+            def checkpoint_identity(self):
+                return {"strategy": "buy then sell on next-day condition", "version": 1}
+
+            def export_state(self):
+                return {"memory": list(self.memory)}
+
+            def restore_state(self, state):
+                self.memory = list(state["memory"])
+
+            async def on_day(self, bus, current_date):
+                await super().on_day(bus, current_date)
+                if not self.memory:
+                    assert bus.place_order(self.agent_id, "600519", "buy", 100)["success"]
+                    bus.create_conditional_order(
+                        agent_id=self.agent_id,
+                        stock_code="600519",
+                        side="sell",
+                        quantity=0,
+                        comparator="price_gte",
+                        trigger_price=Decimal("101"),
+                        reasoning="next day exit",
+                        created_phase="close_2",
+                        protective=True,
+                        not_before_day_index=1,
+                        expires_day_index=2,
+                    )
+                else:
+                    assert self.memory == ["2024-03-04"]
+                    assert bus.portfolio.positions["600519"].sellable_quantity(current_date) == 100
+                    assert bus.process_conditional_orders(self.agent_id, "open_1")[0]["success"]
+                self.memory.append(str(current_date))
+
+        async def run(agent, **kwargs):
+            engine = BacktestEngine(EngineConfig(**kwargs), data_provider=FakeDataProvider())
+            return await engine.run([agent], date(2024, 3, 4), date(2024, 3, 5))
+
+        full = await run(StatefulAgent())
+        stopped = {"value": False}
+        path = tmp_path / "checkpoint.json"
+
+        def checkpoint(state):
+            write_checkpoint(path, state)
+            stopped["value"] = True
+
+        first = await run(StatefulAgent(), checkpoint_callback=checkpoint, cancel_check=lambda: stopped["value"])
+        assert first.trading_days == 1
+        resumed_agent = StatefulAgent()
+        resumed = await run(resumed_agent, resume_state=read_checkpoint(path))
+        assert resumed_agent.days_called == [date(2024, 3, 5)]
+        assert resumed.agent_data == full.agent_data
+        assert resumed.trading_days == full.trading_days == 2
+        with pytest.raises(ValueError, match="configuration"):
+            await run(StatefulAgent(), resume_state=read_checkpoint(path), initial_cash=Decimal("5"))
+        changed = FakeDataProvider()
+        changed._df.loc[0, "close"] += 0.1
+        engine = BacktestEngine(EngineConfig(resume_state=read_checkpoint(path)), data_provider=changed)
+        with pytest.raises(ValueError, match="data"):
+            await engine.run([StatefulAgent()], date(2024, 3, 4), date(2024, 3, 5))
+
+    @pytest.mark.asyncio
+    async def test_new_memory_contract_saves_first_day_and_restores_into_next_prompt(self):
+        import json
+
+        from traderharness.agents.tool_agent import ToolAgent
+
+        class ScriptedControlClient:
+            def __init__(self):
+                self.messages = []
+
+            async def chat(self, messages, tools=None):
+                self.messages.append(str(messages))
+                names = {tool["function"]["name"] for tool in tools or []}
+                tool = "finish_day" if "finish_day" in names else "complete_phase"
+                arguments = {"summary": "first-day-memory-marker"}
+                if tool == "complete_phase":
+                    arguments["decision"] = "no_trade"
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [
+                        {
+                            "id": f"c{len(self.messages)}",
+                            "type": "function",
+                            "function": {"name": tool, "arguments": json.dumps(arguments)},
+                        }
+                    ],
+                }
+
+        client = ScriptedControlClient()
+        agent = ToolAgent(
+            "memory",
+            "Memory",
+            client,
+            allowed_tools=["complete_phase", "finish_day"],
+            require_phase_completion=True,
+            persistent_memory=True,
+        )
+        await self._make_engine().run([agent], date(2024, 3, 4), date(2024, 3, 5))
+        assert len(agent._memory.get_recent()) == 2
+        assert "first-day-memory-marker" in client.messages[5]
+
+    @pytest.mark.asyncio
     async def test_cooperative_cancellation_stops_before_next_trading_day(self):
         state = {"cancelled": False}
         config = EngineConfig(
@@ -260,9 +370,7 @@ class TestBacktestEngine:
         bus.on("run_end", lambda **kw: events_received.append("run_end"))
 
         engine = self._make_engine(event_bus=bus)
-        await engine.run(
-            agents=[DummyAgent()], start_date=date(2024, 3, 4), end_date=date(2024, 3, 5)
-        )
+        await engine.run(agents=[DummyAgent()], start_date=date(2024, 3, 4), end_date=date(2024, 3, 5))
         assert "run_start" in events_received
         assert "run_end" in events_received
         assert "day_start" in events_received
@@ -350,9 +458,7 @@ class TestBacktestEngine:
     async def test_result_contains_equity_curve(self):
         engine = self._make_engine()
         agent = DummyAgent()
-        result = await engine.run(
-            agents=[agent], start_date=date(2024, 3, 4), end_date=date(2024, 3, 5)
-        )
+        result = await engine.run(agents=[agent], start_date=date(2024, 3, 4), end_date=date(2024, 3, 5))
         assert agent.agent_id in result.agent_data
         assert "equity_curve" in result.agent_data[agent.agent_id]
 

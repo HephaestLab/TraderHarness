@@ -1,0 +1,4 @@
+interface:
+  display_name: "TraderHarness Backtest"
+  short_description: "Run auditable A-share backtests with Codex as the decision Agent"
+  default_prompt: "Run a masked TraderHarness backtest with Codex as the decision Agent, then audit and open the result."

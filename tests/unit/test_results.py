@@ -102,3 +102,18 @@ def test_failed_summary_exposes_error_without_opening_full_artifact(tmp_path, mo
     summary = results.read_result_summary(path)
     assert summary["status"] == "failed"
     assert summary["error"] == "ReplayMismatchError: request diverged"
+
+
+def test_compact_review_preserves_origin_and_survives_cached_second_read():
+    import copy
+
+    decision = {"content": "Register the frozen stop"}
+    origin = {"name": "place_order", "result": {"protective_conditional_order_id": "cond-1"}}
+    analysis = {"agents": {"agent": {"decisions": [decision], "tools": [origin],
+        "trade_reviews": [{"decision_indices": [0], "order_tool_index": None, "origin_tool_index": 0}]}}}
+    compact = results.compact_result_analysis(analysis)
+    review = compact["agents"]["agent"]["trade_reviews"][0]
+    assert review["origin_tool"] == origin
+    assert review["decisions"] == [decision]
+    expected = copy.deepcopy(compact)
+    assert results.compact_result_analysis(compact) == expected

@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
+    "build:codex": "tsc -b && vite build --config vite.codex.config.ts",
     "lint": "eslint .",
     "test": "vitest run",
     "test:e2e": "playwright test",

@@ -15,8 +15,12 @@ Usage:
 from __future__ import annotations
 
 import queue
+import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import Decimal
@@ -39,7 +43,36 @@ class LiveFeed:
         self._queue: queue.Queue[FeedEvent] = queue.Queue(maxsize=maxsize)
         self._event_bus = EventBus()
         self._done = False
+        self._audit_sink: Callable[[FeedEvent], None] | None = None
+        self._delivery_error: Exception | None = None
+        self._sink_lock = threading.RLock()
+        self.dropped_display_events = 0
         self._wire_engine_events()
+        self._pending_events: ContextVar[Any] = ContextVar(f"feed-pending-{id(self)}", default=None)
+
+    @contextmanager
+    def defer_events(self):
+        """Stage financial events until the environment has durably committed state."""
+        if self._pending_events.get() is not None:
+            raise RuntimeError("Nested feed transactions are unsupported")
+        pending = _PendingEvents(self)
+        token = self._pending_events.set(pending)
+        try:
+            yield pending
+        finally:
+            self._pending_events.reset(token)
+
+    def set_audit_sink(self, sink: Callable[[FeedEvent], None]) -> None:
+        """Persist events before offering them to the bounded display queue."""
+        self._audit_sink = sink
+
+    @property
+    def has_audit_sink(self) -> bool:
+        return self._audit_sink is not None
+
+    def check_health(self) -> None:
+        if self._delivery_error is not None:
+            raise RuntimeError(f"Audit journal unavailable: {self._delivery_error}") from self._delivery_error
 
     @property
     def event_bus(self) -> EventBus:
@@ -61,6 +94,8 @@ class LiveFeed:
             "llm_response",
             "tool_call",
             "order_placed",
+            "conditional_order",
+            "error",
             "breakpoint_hit",
             "paper_clock",
             "paper_quote",
@@ -77,12 +112,30 @@ class LiveFeed:
         return handler
 
     def _push(self, event_type: str, data: dict[str, Any]) -> None:
+        pending = self._pending_events.get()
+        if pending is not None:
+            pending.events.append({"type": event_type, "data": deepcopy(data)})
+            return
+        with self._sink_lock:
+            self._deliver(event_type, data)
+
+    def _deliver(self, event_type: str, data: dict[str, Any]) -> None:
+        self.check_health()
         cleaned = self._json_value(data)
         event = FeedEvent(type=event_type, ts=time.time(), data=cleaned)
+        if self._audit_sink is not None:
+            try:
+                self._audit_sink(event)
+            except Exception as exc:
+                # EventBus deliberately isolates handler exceptions. Retain a
+                # sticky error that the runner checks before its next action.
+                self._delivery_error = exc
+                self._done = True
+                raise
         try:
             self._queue.put_nowait(event)
         except queue.Full:
-            pass
+            self.dropped_display_events += 1
         if event_type == "run_end":
             self._done = True
 
@@ -134,3 +187,18 @@ class LiveFeed:
             if ev is None:
                 break
             yield ev
+
+
+class _PendingEvents:
+    def __init__(self, feed: LiveFeed) -> None:
+        self.feed = feed
+        self.events: list[dict[str, Any]] = []
+        self.committed = False
+
+    def commit(self) -> None:
+        if self.committed:
+            raise RuntimeError("Events already committed")
+        with self.feed._sink_lock:
+            for event in self.events:
+                self.feed._deliver(event["type"], event["data"])
+        self.committed = True

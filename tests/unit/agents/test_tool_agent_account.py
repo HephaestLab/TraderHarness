@@ -3,7 +3,6 @@
 from datetime import date
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import pandas as pd
 import pytest
@@ -63,10 +62,16 @@ async def test_tool_context_keeps_run_initial_cash_after_portfolio_changes(tmp_p
         memory_dir=str(tmp_path),
         workspace_root=str(tmp_path / "sandbox"),
     )
-    agent._loop.run_day = AsyncMock(return_value=DayResult())
+    contexts = []
+
+    async def daily_stages(current_date, ctx, **kwargs):
+        contexts.append(ctx)
+        yield "close_2", DayResult()
+
+    agent._loop.iter_day = daily_stages
 
     await agent.on_day(bus, date(2024, 3, 5))
 
-    context = agent._loop.run_day.await_args.args[1]
+    context = contexts[0]
     assert context.initial_cash == initial_cash
     assert context.workspace_root == str(tmp_path / "sandbox")

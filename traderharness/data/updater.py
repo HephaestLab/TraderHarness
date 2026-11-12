@@ -33,6 +33,7 @@ class DataUpdater:
         "5min",
         "valuation",
         "fundamentals",
+        "fundamentals_summary",
         "dividends",
         "announcements",
         "news",
@@ -45,6 +46,7 @@ class DataUpdater:
         "benchmark",
         "valuation",
         "fundamentals",
+        "fundamentals_summary",
         "dividends",
         "5min",
         "announcements",
@@ -59,6 +61,7 @@ class DataUpdater:
         min5_provider=None,
         valuation_provider=None,
         fundamentals_provider=None,
+        fundamentals_summary_provider=None,
         dividends_provider=None,
         announcements_provider=None,
         news_provider=None,
@@ -70,6 +73,7 @@ class DataUpdater:
             "5min": min5_provider,
             "valuation": valuation_provider,
             "fundamentals": fundamentals_provider,
+            "fundamentals_summary": fundamentals_summary_provider,
             "dividends": dividends_provider,
             "announcements": announcements_provider,
             "news": news_provider,
@@ -77,6 +81,25 @@ class DataUpdater:
         }
 
     def update(
+        self,
+        *,
+        only=None,
+        since=None,
+        end=None,
+        dry_run=False,
+    ) -> dict[str, Any]:
+        if dry_run:
+            return self._update(only=only, since=since, end=end, dry_run=True)
+        from traderharness.core.lease import FileLease
+
+        owner = FileLease(self.root / ".canonical-write.lock")
+        owner.acquire()
+        try:
+            return self._update(only=only, since=since, end=end, dry_run=False)
+        finally:
+            owner.release()
+
+    def _update(
         self,
         *,
         only: set[str] | None = None,
@@ -91,7 +114,7 @@ class DataUpdater:
         end = end or date.today()
 
         ordered = [name for name in self.UPDATE_ORDER if name in selected]
-        plans = {name: UpdatePlan(name, since or self._next_date(name), end) for name in ordered}
+        plans = {name: UpdatePlan(name, since or self._next_date(name, end=end), end) for name in ordered}
         if dry_run:
             return plans
 
@@ -139,6 +162,37 @@ class DataUpdater:
                                 f"needs {target_session}. Include daily in --only or update it first."
                             )
                         codes = self._stock_codes_with_trades(plan.start, plan.end)
+                        from traderharness.data.minute_pipeline import MinutePipeline
+
+                        if isinstance(provider, MinutePipeline):
+
+                            def progress(**values):
+                                dataset_state.update(values)
+                                self._write_pipeline_state(state)
+
+                            collected = provider.collect(codes, plan.start, plan.end, progress=progress)
+                            writer = self._writer(name)
+                            collected.paths, conflicts = writer.isolate_conflicts(collected.paths)
+                            collected.failures.extend(conflicts)
+                            write_result = writer.merge_files(collected.paths)
+                            from traderharness.data.minute_gaps import clear_committed_minute_gaps
+
+                            clear_committed_minute_gaps(self.root, collected.paths)
+                            if collected.failures:
+                                raise RuntimeError(
+                                    f"{len(collected.failures)} minute shards need attention; "
+                                    "validated shards are saved for resume"
+                                )
+                            results[name] = write_result
+                            dataset_state.update(
+                                status="complete",
+                                rows_before=write_result.rows_before,
+                                rows_after=write_result.rows_after,
+                                rows_added=write_result.rows_added,
+                                provider_metrics=provider.metrics,
+                            )
+                            self._write_pipeline_state(state)
+                            continue
                         delta = provider.fetch(codes, plan.start, plan.end)
                         if codes and delta.empty:
                             raise RuntimeError(
@@ -151,11 +205,69 @@ class DataUpdater:
                             if missing_codes:
                                 preview = ", ".join(missing_codes[:10])
                                 raise RuntimeError(
-                                    "5min provider omitted active codes: "
-                                    f"{preview} ({len(missing_codes)} total)"
+                                    f"5min provider omitted active codes: {preview} ({len(missing_codes)} total)"
                                 )
-                    elif name in {"daily", "valuation", "fundamentals", "dividends"}:
+                    elif name == "fundamentals_summary" and getattr(provider, "supports_bulk_disclosures", False):
+
+                        def summary_progress(**values):
+                            dataset_state.update(values)
+                            self._write_pipeline_state(state)
+
+                        delta = provider.fetch(
+                            [],
+                            plan.start,
+                            plan.end,
+                            checkpoint_root=self.root,
+                            resume_key=run_id,
+                            progress=summary_progress,
+                        )
+                        receipt = delta.attrs.get("query_receipt", {})
+                        if not (
+                            receipt.get("version") == 1
+                            and receipt.get("complete") is True
+                            and receipt.get("dataset") == name
+                            and receipt.get("start_date") == str(plan.start)
+                            and receipt.get("end_date") == str(plan.end)
+                            and receipt.get("source_scope") == "current_financial_summary_index"
+                        ):
+                            raise ValueError("财报摘要未提供完整批量查询凭据，未提交")
+                        dataset_state["query_receipt"] = receipt
+                    elif name in {"daily", "valuation", "fundamentals", "fundamentals_summary", "dividends"}:
                         codes = self._stock_codes()
+                        from traderharness.data.daily_pipeline import DailyPipeline
+
+                        if isinstance(provider, DailyPipeline):
+
+                            def daily_progress(**values):
+                                dataset_state.update(values)
+                                self._write_pipeline_state(state)
+
+                            collected = provider.collect(
+                                codes, plan.start, plan.end, progress=daily_progress, universe_mode="all"
+                            )
+                            if collected.paths:
+                                delta = pd.concat(
+                                    [pd.read_parquet(path) for path in collected.paths], ignore_index=True
+                                )
+                                write_result = self._writer(name).merge(delta)
+                                provider.confirm_committed(codes, plan.start, plan.end)
+                            else:
+                                from traderharness.data.writers import WriteResult
+
+                                write_result = WriteResult(0, 0)
+                            if collected.failures:
+                                raise RuntimeError(
+                                    f"{len(collected.failures)} 只证券日线待补齐，成功数据已保存，可断点重试"
+                                )
+                            results[name] = write_result
+                            dataset_state.update(
+                                status="complete",
+                                rows_before=write_result.rows_before,
+                                rows_after=write_result.rows_after,
+                                rows_added=write_result.rows_added,
+                            )
+                            self._write_pipeline_state(state)
+                            continue
                         delta = provider.fetch(codes, plan.start, plan.end)
                     else:
                         delta = provider.fetch(plan.start, plan.end)
@@ -206,8 +318,20 @@ class DataUpdater:
         run_temporary.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
         run_temporary.replace(run_path)
 
-    def _next_date(self, name: str) -> date:
+    def _next_date(self, name: str, *, end: date | None = None) -> date:
         watermark = self._watermark(name)
+        if name == "fundamentals_summary" and watermark is None:
+            return (end or date.today()) - timedelta(days=365)
+        if name == "daily":
+            from traderharness.data.daily_gaps import earliest_daily_gap
+
+            known_gap = earliest_daily_gap(self.root)
+            if known_gap:
+                return (
+                    min(date.fromisoformat(known_gap), watermark + timedelta(days=1))
+                    if watermark
+                    else date.fromisoformat(known_gap)
+                )
         if watermark is None:
             raise FileNotFoundError(
                 f"Cannot update {name}: no canonical local dataset. "
@@ -222,8 +346,8 @@ class DataUpdater:
             return self._max_parquet_date(self.root / "index_300.parquet", "date")
         if name == "valuation":
             return self._max_parquet_date(self.root / "valuation.parquet", "date")
-        if name == "fundamentals":
-            return self._max_parquet_date(self.root / "fundamentals.parquet", "pub_date")
+        if name in {"fundamentals", "fundamentals_summary"}:
+            return self._max_parquet_date(self.root / f"{name}.parquet", "pub_date")
         if name == "dividends":
             path = self.root / "dividends.parquet"
             if not path.exists():
@@ -329,23 +453,21 @@ class DataUpdater:
                 self.root / "valuation.parquet",
                 ["stock_code", "date"],
             )
-        if name == "fundamentals":
+        if name in {"fundamentals", "fundamentals_summary"}:
             return TableWriter(
-                self.root / "fundamentals.parquet",
+                self.root / f"{name}.parquet",
                 ["stock_code", "pub_date", "stat_date"],
             )
         if name == "dividends":
-            return TableWriter(
-                self.root / "dividends.parquet",
-                ["stock_code", "ann_date", "ex_date"],
-            )
+            from traderharness.data.dividend_writer import DividendsWriter
+
+            return DividendsWriter(self.root / "dividends.parquet")
         if name == "5min":
             return Min5PartitionWriter(self.root / "5min_clean")
         if name == "announcements":
-            return TableWriter(
-                self.root / "announcements.parquet",
-                ["stock_code", "title", "announcement_time"],
-            )
+            from traderharness.data.announcement_writer import AnnouncementsWriter
+
+            return AnnouncementsWriter(self.root / "announcements.parquet")
         if name == "news":
             return TableWriter(self.root / "news_cls.parquet", ["id"])
         raise ValueError(name)
@@ -362,16 +484,12 @@ class DataUpdater:
             value = self._watermark(name)
             watermarks[name] = value.isoformat() if value else None
         metadata["watermarks"] = watermarks
-        daily_path = self.root / "daily.parquet"
-        if daily_path.is_file():
-            daily_dates = pd.read_parquet(daily_path, columns=["date"])
-            if not daily_dates.empty:
-                daily_summary = metadata.setdefault("daily", {})
-                daily_summary["date_range"] = [
-                    pd.Timestamp(daily_dates["date"].min()).date().isoformat(),
-                    pd.Timestamp(daily_dates["date"].max()).date().isoformat(),
-                ]
-                daily_summary["refreshed_at"] = attempted_at
+        from traderharness.data.daily_metadata import daily_metadata_summary
+
+        daily_summary = daily_metadata_summary(self.root)
+        if daily_summary is not None:
+            metadata.setdefault("daily", {}).update(daily_summary, refreshed_at=attempted_at)
+            metadata["watermarks"].pop("daily", None)
         if pipeline_state is not None:
             metadata["pipeline"] = {
                 "run_id": pipeline_state.get("run_id"),

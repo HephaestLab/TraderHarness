@@ -23,6 +23,8 @@ from traderharness.tools.analysis import (
     build_sector_summary,
 )
 from traderharness.tools.contracts import is_current_contract
+from traderharness.tools.registry import is_legacy_replay_context
+from traderharness.tools.security_resolution import resolve_security_code
 
 if TYPE_CHECKING:
     from traderharness.tools.registry import ToolContext
@@ -42,6 +44,11 @@ _PHASE_CAP = {
     "close_window": 15 * 60,
 }
 
+# Public research fields must not inherit the canonical file's evolving schema.
+# A later provider can append status/provenance columns to future rows; exposing
+# those all-null columns in a historical view changes its visible input/replay.
+_DAILY_RESEARCH_COLUMNS = ("date", "open", "high", "low", "close", "volume", "amount", "stock_code")
+
 
 def _visible_minute_cap(ctx: ToolContext) -> int:
     """Max minute-of-day of 5-min bars visible at the current decision point."""
@@ -59,7 +66,7 @@ def _mask_df(ctx: ToolContext, df: pd.DataFrame, col: str = "date") -> pd.DataFr
     if entity_masker is None:
         return out
     out = entity_masker.mask_df(out)
-    if getattr(ctx, "replay_mode", False) and not getattr(ctx, "require_decision_card", False):
+    if is_legacy_replay_context(ctx):
         return out
     for column in out.columns:
         if pd.api.types.is_object_dtype(out[column]) or pd.api.types.is_string_dtype(out[column]):
@@ -69,7 +76,8 @@ def _mask_df(ctx: ToolContext, df: pd.DataFrame, col: str = "date") -> pd.DataFr
 
 def _unmask_code(ctx: ToolContext, code: str) -> str:
     masker = getattr(ctx, "entity_masker", None)
-    return masker.unmask_code(code) if masker is not None else code
+    internal_code = masker.unmask_code(code) if masker is not None else code
+    return resolve_security_code(ctx, internal_code)
 
 
 def _mask_obj(ctx: ToolContext, value):
@@ -79,7 +87,7 @@ def _mask_obj(ctx: ToolContext, value):
     masker = getattr(ctx, "entity_masker", None)
     if masker is not None:
         value = masker.mask_obj(value)
-        if not getattr(ctx, "replay_mode", False) or getattr(ctx, "require_decision_card", False):
+        if not is_legacy_replay_context(ctx):
             value = masker.sanitize_agent_obj(value)
     return value
 
@@ -116,6 +124,7 @@ class MarketAPI:
         if df is None or df.empty:
             return pd.DataFrame()
         filtered = df[df["date"] < self._ctx.current_date].tail(days).reset_index(drop=True)
+        filtered = filtered.loc[:, [column for column in _DAILY_RESEARCH_COLUMNS if column in filtered.columns]]
         return _mask_df(self._ctx, filtered)
 
     def get_kline_5min(self, code: str) -> pd.DataFrame:
@@ -156,7 +165,7 @@ class MarketAPI:
     def get_all_daily(self, days: int = 20, **kwargs) -> pd.DataFrame:
         """Get all-market recent N days as a single DataFrame.
 
-        Returns columns: stock_code, date, open, high, low, close, volume, change_pct.
+        Returns OHLCV, amount (when supplied), stock_code, date and change_pct.
         ``change_pct`` is vs the previous visible bar of the same stock (NaN on
         the first bar in the returned window).
         """
@@ -170,6 +179,7 @@ class MarketAPI:
                 "offset/date_offset are not supported."
             )
         days = min(max(int(days), 1), 120)
+        vectorized = getattr(self._ctx, "tool_contract_version", None) in {"v8", "v9", "v10", "v11", "v12", "v13"}
         frames = []
         for code, df in self._ctx.preloaded_daily.items():
             if df is None or df.empty:
@@ -177,14 +187,19 @@ class MarketAPI:
             filtered = df[df["date"] < self._ctx.current_date].tail(days)
             if filtered.empty:
                 continue
-            chunk = filtered.copy()
+            chunk = filtered.loc[:, [column for column in _DAILY_RESEARCH_COLUMNS if column in filtered.columns]].copy()
             chunk["stock_code"] = code
-            closes = chunk["close"].astype(float)
-            chunk["change_pct"] = (closes / closes.shift(1) - 1.0) * 100.0
+            if not vectorized:
+                closes = chunk["close"].astype(float)
+                chunk["change_pct"] = (closes / closes.shift(1) - 1.0) * 100.0
             frames.append(chunk)
         if not frames:
             return pd.DataFrame()
         out = pd.concat(frames, ignore_index=True)
+        if vectorized:
+            closes = out["close"].astype(float)
+            previous = closes.groupby(out["stock_code"], sort=False).shift(1)
+            out["change_pct"] = (closes / previous - 1.0) * 100.0
         if "change_pct" in out.columns:
             out["change_pct"] = out["change_pct"].round(2)
         return _mask_df(self._ctx, out)
@@ -364,11 +379,17 @@ class NewsAPI:
         ann_data = self._ctx.tool_call_cache.get("_announcements_data")
         if ann_data is None or ann_data.empty:
             return []
+        from traderharness.data.announcement_visibility import (
+            announcement_visible_mask,
+            normalize_announcement_visibility,
+        )
+
+        ann_data = normalize_announcement_visibility(ann_data)
         start = self._ctx.current_date - timedelta(days=days)
         filtered = ann_data[
             (ann_data["stock_code"] == code)
             & (ann_data["announcement_time"].dt.date >= start)
-            & (ann_data["announcement_time"].dt.date < self._ctx.current_date)
+            & announcement_visible_mask(ann_data, self._ctx)
         ]
         masker = getattr(self._ctx, "date_masker", None)
         results = []

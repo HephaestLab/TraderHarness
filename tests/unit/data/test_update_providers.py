@@ -29,6 +29,12 @@ from traderharness.data.update_providers import (
 )
 
 
+@pytest.fixture(autouse=True)
+def isolated_provider_budget_home(tmp_path, monkeypatch):
+    """Mock HTTP attempts must not debit the user's persistent supplier budget."""
+    monkeypatch.setenv("TRADERHARNESS_HOME", str(tmp_path / "provider-test-home"))
+
+
 def test_baostock_exchange_code_mapping():
     assert baostock_code("600519") == "sh.600519"
     assert baostock_code("300750") == "sz.300750"
@@ -112,6 +118,7 @@ def test_parse_baostock_dividends_converts_per_share_to_per_ten_shares():
         [
             {
                 "dividPlanAnnounceDate": "2026-03-01",
+                "dividPlanDate": "2026-05-12",
                 "dividOperateDate": "2026-05-20",
                 "dividRegistDate": "2026-05-19",
                 "dividCashPsBeforeTax": "0.228",
@@ -126,14 +133,23 @@ def test_parse_baostock_dividends_converts_per_share_to_per_ten_shares():
     assert row["cash_dividend"] == pytest.approx(2.28)
     assert row["bonus_shares"] == pytest.approx(2.0)
     assert row["transfer_shares"] == pytest.approx(3.0)
+    assert str(row["ann_date"])[:10] == "2026-05-13"
+
+
+@pytest.mark.parametrize("implementation", [None, "invalid", "2026-05-21"])
+def test_baostock_final_dividend_without_timely_implementation_notice_is_not_backfilled(implementation):
+    with pytest.raises(ValueError, match="实施公告"):
+        parse_baostock_dividends("000001", [{
+            "dividPlanAnnounceDate": "2026-03-01", "dividPlanDate": implementation,
+            "dividOperateDate": "2026-05-20", "dividRegistDate": "2026-05-19",
+            "dividCashPsBeforeTax": "0.228", "dividStocksPs": "0", "dividReserveToStockPs": "0",
+        }])
 
 
 def test_parse_eastmoney_5min_converts_lots_to_canonical_shares():
     frame = parse_eastmoney_5min_klines(
         "600519",
-        [
-            "2026-07-07 10:00,1193.65,1194.00,1194.99,1192.24,488,58256908.00,0.23,0.01,0.10,0.00"
-        ],
+        ["2026-07-07 10:00,1193.65,1194.00,1194.99,1192.24,488,58256908.00,0.23,0.01,0.10,0.00"],
     )
 
     assert frame.to_dict("records") == [
@@ -159,12 +175,12 @@ def test_cls_latest_flash_fetch_uses_one_page_and_filters_window(monkeypatch):
     provider = ClsNewsProvider(delay=0)
     calls = []
 
-    def page(client, last_time):
+    def page(client, last_time, **kwargs):
         calls.append(last_time)
         return [
             {
                 "id": "inside",
-                "ctime": int(datetime(2026, 8, 21, 9, 45).timestamp()),
+                "ctime": int(datetime(2026, 8, 21, 9, 45, tzinfo=update_providers.MARKET_TIMEZONE).timestamp()),
                 "content": "盘中重要快讯",
                 "level": "A",
                 "tags": [{"name": "宏观"}],
@@ -172,7 +188,7 @@ def test_cls_latest_flash_fetch_uses_one_page_and_filters_window(monkeypatch):
             },
             {
                 "id": "outside",
-                "ctime": int(datetime(2026, 8, 21, 9, 20).timestamp()),
+                "ctime": int(datetime(2026, 8, 21, 9, 20, tzinfo=update_providers.MARKET_TIMEZONE).timestamp()),
                 "content": "窗口外快讯",
             },
         ]
@@ -215,15 +231,18 @@ def test_parse_cninfo_preserves_non_a_share_code_width_for_filtering():
     )
 
     assert parsed["stock_code"] == "02513"
-    assert CninfoAnnouncementsProvider._parse_items(
-        [
-            {
-                "secCode": "02513",
-                "secName": "智谱",
-                "announcementTime": 1709251200000,
-            }
-        ]
-    ) == []
+    assert (
+        CninfoAnnouncementsProvider._parse_items(
+            [
+                {
+                    "secCode": "02513",
+                    "secName": "智谱",
+                    "announcementTime": 1709251200000,
+                }
+            ]
+        )
+        == []
+    )
 
 
 def test_retry_failed_batches_only_resubmits_failed_codes():
@@ -292,7 +311,7 @@ def test_baostock_provider_retries_batches_when_process_pool_stalls(monkeypatch)
         _processes = {}
 
         def __init__(self, *, max_workers):
-            assert max_workers == 2
+            assert max_workers == 1  # official policy: no concurrent connections
 
         def submit(self, function, job):
             future = FakeFuture(job)
@@ -423,11 +442,7 @@ def test_eastmoney_one_minute_provider_uses_recent_trends_endpoint(tmp_path):
                 200,
                 json={
                     "rc": 0,
-                    "data": {
-                        "trends": [
-                            "2026-08-21 09:31,1500,1499,1501,1498,100,150000,0"
-                        ]
-                    },
+                    "data": {"trends": ["2026-08-21 09:31,1500,1499,1501,1498,100,150000,0"]},
                 },
                 request=request,
             )
@@ -436,7 +451,8 @@ def test_eastmoney_one_minute_provider_uses_recent_trends_endpoint(tmp_path):
     frame = provider._fetch_one(client, "600519", date(2026, 8, 21), date(2026, 8, 21))
 
     assert client.params["ndays"] == "5"
-    assert frame.iloc[0]["close"] == 1500
+    assert frame.iloc[0]["open"] == 1500
+    assert frame.iloc[0]["close"] == 1499
     assert frame.iloc[0]["volume"] == 10_000
 
 
@@ -445,6 +461,23 @@ def test_eastmoney_one_minute_live_constructor_does_not_require_staging_path():
 
     assert provider.interval_minutes == 1
     assert provider.cache_dir.name == "traderharness-eastmoney-1m"
+
+
+def test_eastmoney_live_fields_are_native_ohlc_not_previous_close_or_zero_fills():
+    frame = parse_eastmoney_1min_trends(
+        "000001",
+        [
+            "2026-09-28 09:30,11.28,11.28,11.28,11.28,4961,5596008,11.28",
+            "2026-09-28 09:31,11.29,11.31,11.32,11.28,100,113100,11.30",
+            "2026-09-28 09:32,11.30,11.31,11.32,11.29,-,-,11.30",
+        ],
+        start=date(2026, 9, 28),
+        end=date(2026, 9, 28),
+    )
+    assert frame.iloc[1][["open", "close", "high", "low"]].tolist() == [11.29, 11.31, 11.32, 11.28]
+    assert frame.iloc[0]["volume"] == 496100
+    assert frame["source"].tolist() == ["eastmoney_1m"] * 3
+    assert pd.isna(frame.iloc[2]["volume"]) and pd.isna(frame.iloc[2]["amount"])
 
 
 def test_sina_one_minute_provider_normalizes_recent_rows(tmp_path):
@@ -513,8 +546,8 @@ def test_live_minute_cascade_cools_failed_primary_and_backfills_only_missing():
     fallback = Provider(frame=fallback_frame)
     cascade = CascadingLiveMinuteProvider(primary, fallback, primary_cooldown=300)
 
-    first = cascade.fetch_latest(["600519"], date(2026, 8, 21))
-    second = cascade.fetch_latest(["600519"], date(2026, 8, 21))
+    first = cascade.fetch_latest(["600519"], date(2026, 8, 21), cutoff=pd.Timestamp("2026-08-21 09:31"))
+    second = cascade.fetch_latest(["600519"], date(2026, 8, 21), cutoff=pd.Timestamp("2026-08-21 09:31"))
 
     assert not first.empty and not second.empty
     assert primary.calls == [["600519"]]
@@ -545,7 +578,7 @@ def test_live_minute_cascade_retains_partial_primary_when_fallback_fails():
         Provider(error=RuntimeError("fallback unavailable")),
     )
 
-    result = cascade.fetch_latest(["000001", "600519"], date(2026, 8, 21))
+    result = cascade.fetch_latest(["000001", "600519"], date(2026, 8, 21), cutoff=pd.Timestamp("2026-08-21 09:31"))
 
     assert result["stock_code"].tolist() == ["600519"]
     assert cascade.last_failed == ["000001"]
@@ -648,3 +681,21 @@ def test_resilient_request_opens_circuit_on_forbidden_response():
 
     assert gate.stats["blocked"] == 1
     assert gate.blocked_until == 310.0
+
+
+def test_long_retry_after_is_never_shortened_to_local_retry_limit():
+    from traderharness.data.network import AdaptiveRequestGate, ProviderCircuitOpenError, resilient_request
+
+    class Client:
+        calls = 0
+
+        def request(self, method, url, **kwargs):
+            self.calls += 1
+            return httpx.Response(429, headers={"Retry-After": "3600"}, request=httpx.Request(method, url))
+
+    client = Client()
+    gate = AdaptiveRequestGate(min_interval=0, sleeper=lambda _: None, monotonic=lambda: 10.0)
+    with pytest.raises(ProviderCircuitOpenError):
+        resilient_request(client, "GET", "https://x", gate=gate)
+    assert client.calls == 1
+    assert gate.blocked_until == 3610.0

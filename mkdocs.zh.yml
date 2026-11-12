@@ -1,5 +1,5 @@
 site_name: TraderHarness
-site_description: 面向 A 股的 AI / LLM 交易 Agent 回测框架：时点数据、实体掩码、渐进撮合、指纹回放与完整轨迹审计
+site_description: 用 Codex 验证交易策略：自然语言规则、A 股遮罩回测、逐笔证据、受控优化与连续模拟账户
 site_url: https://hephaestlab.github.io/TraderHarness/zh/
 site_author: HephaestLab
 docs_dir: docs
@@ -78,6 +78,11 @@ markdown_extensions:
 
 nav:
   - 概览: index.md
+  - Codex Skill: codex-skill.md
+  - 策略优化实验: strategy-optimization.md
+  - 结果与统计口径: metrics.md
+  - 连续模拟账户: continuous-paper.md
+  - 模型与后台执行: background-execution.md
   - AI 炒股回测指南: guides/agent-stock-backtesting.md
   - Masked vs Unmasked: masking-ab-showcase.md
   - 快速上手: quickstart.md
@@ -86,6 +91,8 @@ nav:
   - 项目对比: comparison.md
   - 多角色委员会: design/multi-role-agent.md
   - Agent 工具合同 v5: design/agent-tool-contract-v5.md
+  - Codex 插件化开发设计: design/traderharness-codex-plugin.md
+  - 可选 Codex 插件: codex-plugin.md
   - 强化学习与评测轨迹: training-data.md
   - 数据与许可: data.md
   - 每日模拟盘: paper-trading.md

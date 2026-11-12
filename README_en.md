@@ -1,8 +1,8 @@
 # TraderHarness
 
 <p align="center">
-  <strong>A contamination-resistant backtesting environment for LLM trading agents — and a training-data synthesizer built on every run.</strong><br>
-  Real A-share data · strict point-in-time masking · fingerprinted replay → trajectory export
+  <strong>Turn a trading idea into a Codex agent. Test every decision against real market history.</strong><br>
+  Design an agent · run a masked backtest · review trades · replay the evidence
 </p>
 
 <p align="center">
@@ -14,18 +14,32 @@
   · <a href="README.md">中文</a> · <a href="https://hephaestlab.github.io/TraderHarness/">Docs</a>
 </p>
 
-LLM agents are moving into real trading. Research, decision-making, and order placement are increasingly done
-end-to-end by a model, not by a hand-coded strategy.
+TraderHarness lets Codex turn a natural-language strategy into an agent, run it against real China A-share history, and review whether its trades followed the strategy. Codex makes decisions; TraderHarness controls visible information, portfolio state, matching, and replayable evidence.
 
-But "backtest the agent" still has no standardized rig. A general-purpose model may recognize the dates, the
-companies, or the very history it is being tested on — leakage that quietly invalidates the evaluation. Fill
-conventions are ad hoc, runs cannot be reproduced, and the conclusions are hard to trust.
+Point-in-time data, date and company masking, and deterministic replay help reduce evaluation contamination from future information and model memory. Recorded trajectories can also become training data.
 
-TraderHarness is that rig: a contamination-resistant execution environment for LLM trading agents — and, because
-every model call is recorded at full fidelity, a data synthesizer that turns those runs into trajectory training data.
+## Start here
 
-**Start with evidence:** [explore the zero-credential Masked vs Unmasked experiment](https://hephaestlab.github.io/TraderHarness/masking-ab-showcase/) · [run the no-key replay](#quick-start) · [compare its scope with TradingAgents,
-StockBench, and Qlib](docs/comparison.md) · [read the LLM-agent backtesting guide](https://hephaestlab.github.io/TraderHarness/guides/agent-stock-backtesting/) · [中文文档](https://hephaestlab.github.io/TraderHarness/zh/)
+| Your goal | Entry point | What you need |
+|---|---|---|
+| See a result first | [Explore the recorded masking experiment](https://hephaestlab.github.io/TraderHarness/masking-ab-showcase/) | Just a browser; no dataset download |
+| Design and run your own Codex agent | [Codex Skill setup guide](docs/en/codex-skill.md) | Repository or independent Skill bundle, Python 3.10–3.12, Codex; full data for backtests |
+| Use the CLI or a model API | [Quick start](#quick-start) | Python and full data; recorded replay needs no model key |
+
+Open this repository in Codex and send:
+
+```text
+Use $traderharness to check setup and data coverage, then run trend-breakout
+for 2022-03-14 with both masks enabled, using my current Codex model.
+Verify replay, open the result, explain each trade, and identify the next
+strategy improvement worth testing.
+```
+
+Codex integration currently requires a source install; the public PyPI 1.1.0 release does not include this workflow. The first full dataset download takes time. Codex decisions use your account allowance without a separate model-provider API key. The browser example is recorded; a new run may make different decisions.
+
+The workbench supports local Codex model and reasoning-effort selection for independent background backtests and paper accounts. Jobs can continue after the Codex window closes while the computer stays awake and connected. Settings includes Windows login startup and execution notices. See [models and background execution](docs/en/background-execution.md).
+
+The new workflow freezes strategy versions, runs [bounded baseline, candidate and held-out comparisons](docs/en/strategy-optimization.md), reviews every trade against actual evidence, and exports an offline share page. [Continuous paper accounts](docs/en/continuous-paper.md) retain cash, holdings and strategy memory across pauses and restarts; the guide states the remaining open-market and cross-day acceptance checks.
 
 <p align="center"><strong>▶ TraderHarness: A Day in the Life of a Trading Agent</strong></p>
 
@@ -36,7 +50,9 @@ https://github.com/user-attachments/assets/93be886b-525e-4aec-9ca6-69a1dd101904
 > If leakage control, execution fairness, or reproducible LLM evaluation matters to your work, consider starring the
 > repository. New public benchmarks, replay cassettes, and dataset updates will land here.
 
-## Field test: a 21-trading-day mini benchmark in a brutal drawdown
+## Historical benchmark record: 21 trading days
+
+The following retains the original statistics from an earlier release. It has not been revalidated against the current bar ordering, fee rules, and [metric definitions](docs/en/metrics.md), so it should not be compared directly with new runs. Replay reproducibility and financial or strategy correctness are separate checks.
 
 From 2026-06-20 to 2026-07-20 the A-share market sold off hard — the CSI 300 returned **-9.12%** over the window. We ran the same "trend swing" agent card (dual date + entity masking, seed 42, ¥1,000,000 initial cash) against four frontier models; each completed all 21 trading days independently, seeing only masked prices, announcements, and fundamentals:
 
@@ -59,9 +75,8 @@ environment is a live market or a broker. The first production dataset covers Ch
 full-market daily and 5-minute bars, announcements, policy news, fundamentals, valuation, dividends, and the
 CSI 300 benchmark.
 
-- **Contamination-resistant by construction.** Strict point-in-time masking at every data boundary, plus
-  deterministic calendar and company anonymization, so the agent cannot recognize the period or the stocks it
-  is being tested on.
+- **Reduced evaluation contamination.** Point-in-time masking at data boundaries and deterministic date/entity
+  aliases reduce explicit historical clues. News semantics can remain recognizable; complete anonymity is not guaranteed.
 - **Fair execution.** Progressive 5-minute visibility with minute-level matching; every fill goes through one
   path, `TradingBus.place_order()`, at unadjusted historical prices.
 - **Deterministic.** Zero data I/O after preload — the same visible data and action sequence always produce the
@@ -218,6 +233,12 @@ traderharness demo
 `traderharness demo` replays a real masked one-day run without an API key. It is a **streaming historical
 replay** of real local market data, progressively revealed phase by phase — not a live feed and not a synthetic
 substitute.
+
+Codex users can open this repository and ask: “Use `$traderharness` to design a trading Agent.” The repository-level
+Skill and local tool configuration cover setup, Agent Card creation, model-selectable subagent backtests, and deep
+strategy/return/drawdown review without another model API key or a separate plugin install. Install
+`.[codex,data,ui]`, then start a new Codex task; see the [Codex Skill guide](docs/en/codex-skill.md). TraderHarness still owns observations, tools, matching, portfolios,
+and replay.
 
 Launch the local research console:
 

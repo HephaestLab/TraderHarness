@@ -1,6 +1,7 @@
 """CLI surface contracts."""
 
 import json
+from pathlib import Path
 
 from click.testing import CliRunner
 
@@ -53,6 +54,8 @@ def test_run_persists_resolved_model_not_hardcoded_default(monkeypatch, tmp_path
     saved = json.loads(saved_files[0].read_text(encoding="utf-8"))
     assert saved["config"]["model"] == "deepseek-v4-pro"
     assert saved["config"]["model"] != "deepseek-chat"
+    assert saved["config"]["agent_cards"]["momentum-dragon"]["id"] == "momentum-dragon"
+    assert saved["config"]["agent_cards"]["momentum-dragon"]["persona"]
 
 
 def test_run_propagates_all_agent_card_execution_controls(monkeypatch, tmp_path):
@@ -134,6 +137,104 @@ def test_cli_exposes_sft_export_command():
     assert result.exit_code == 0
     assert "--output" in result.output
     assert "--allow-unmasked" in result.output
+
+
+def test_agent_create_validates_and_installs_a_card(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    source = tmp_path / "swing-card.json"
+    source.write_text(
+        json.dumps(
+            {
+                "id": "swing-confirmation",
+                "name": "Swing Confirmation",
+                "description": "Trade confirmed swings with explicit invalidation.",
+                "persona": "Only enter after confirmation. Define the invalidation and exit plan.",
+                "strategy_tags": ["swing", "confirmation"],
+                "allowed_tools": ["get_kline", "get_market_overview"],
+                "model": "deepseek-v4-pro",
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TRADERHARNESS_HOME", str(home))
+
+    result = CliRunner().invoke(main, ["agent", "create", str(source)])
+
+    assert result.exit_code == 0, result.output
+    installed = home / "agents" / "swing-confirmation.json"
+    assert installed.is_file()
+    payload = json.loads(installed.read_text(encoding="utf-8"))
+    assert payload["id"] == "swing-confirmation"
+    assert "get_portfolio" in payload["allowed_tools"]
+    assert "place_order" in payload["allowed_tools"]
+
+
+def test_agent_create_rejects_invalid_card_without_writing(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    source = tmp_path / "bad.json"
+    source.write_text('{"id":"Bad ID","name":"Bad","persona":"x"}', encoding="utf-8")
+    monkeypatch.setenv("TRADERHARNESS_HOME", str(home))
+
+    result = CliRunner().invoke(main, ["agent", "create", str(source)])
+
+    assert result.exit_code == 1
+    assert "Agent Card" in result.output
+    assert not (home / "agents").exists()
+
+
+def test_review_command_writes_a_codex_ready_evidence_pack(tmp_path):
+    result_path = tmp_path / "result.json"
+    output_path = tmp_path / "review.json"
+    result_path.write_text(
+        json.dumps(
+            {
+                "status": "done",
+                "start_date": "2024-03-04",
+                "end_date": "2024-03-06",
+                "trading_days": 3,
+                "config": {
+                    "initial_cash": 1000,
+                    "agent_cards": {
+                        "agent-a": {
+                            "id": "agent-a",
+                            "name": "Agent A",
+                            "persona": "Only buy confirmed breakouts.",
+                        }
+                    },
+                },
+                "agent_data": {
+                    "agent-a": {
+                        "equity_curve": [
+                            ["2024-03-04", 1100],
+                            ["2024-03-05", 880],
+                            ["2024-03-06", 990],
+                        ],
+                        "metrics": {"total_return_pct": -1, "max_drawdown_pct": 20},
+                        "behavior": {},
+                        "trades": [],
+                        "trajectory": {"steps": []},
+                    }
+                },
+                "benchmark": {"name": "CSI 300", "equity_curve": []},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = CliRunner().invoke(
+        main,
+        ["review", str(result_path), "--output", str(output_path)],
+    )
+
+    assert result.exit_code == 0, result.output
+    pack = json.loads(output_path.read_text(encoding="utf-8"))
+    agent = pack["agents"]["agent-a"]
+    assert agent["agent_card"]["persona"] == "Only buy confirmed breakouts."
+    assert agent["equity_attribution"]["max_drawdown"]["peak_date"] == "2024-03-04"
+    assert agent["equity_attribution"]["max_drawdown"]["trough_date"] == "2024-03-05"
+    assert agent["equity_attribution"]["max_drawdown"]["drawdown_pct"] == -20.0
+    assert agent["equity_attribution"]["worst_days"][0]["date"] == "2024-03-05"
+    assert Path(pack["source"]["result_file"]).resolve() == result_path.resolve()
 
 
 def test_ui_defaults_to_localhost_and_requires_explicit_public_opt_in():

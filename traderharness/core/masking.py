@@ -44,6 +44,9 @@ def _to_datetime(value: Any) -> datetime:
 class DateMasker:
     anchor: date
     enabled: bool = True
+    strict_calendar_text: bool = False
+    mask_calendar_fragments: bool = False
+    calendar_time_text: bool = False
     _text_date_re: ClassVar[re.Pattern] = re.compile(
         r"(?<!\d)(?P<year>20\d{2})(?:年|[-/])"
         r"(?P<month>1[0-2]|0?[1-9])(?:月|[-/])(?P<day>3[01]|[12]\d|0?[1-9])日?"
@@ -62,6 +65,19 @@ class DateMasker:
     _text_month_day_re: ClassVar[re.Pattern] = re.compile(
         r"(?<![\d年])(?P<month>1[0-2]|0?[1-9])月"
         r"(?P<day>3[01]|[12]\d|0?[1-9])日"
+    )
+    _extended_date_re: ClassVar[re.Pattern] = re.compile(
+        _text_date_re.pattern.replace(r"20\d{2}", r"(?:19|20)\d{2}")
+        .replace(r"(?!\d)", r"(?:(?!\d)|(?<=日))")
+    )
+    _extended_month_re: ClassVar[re.Pattern] = re.compile(_text_month_re.pattern.replace(r"20\d{2}", r"(?:19|20)\d{2}"))
+    _chinese_datetime_re: ClassVar[re.Pattern] = re.compile(
+        r"(?<!\d)(?P<year>(?:19|20)\d{2})(?:年|[-/])"
+        r"(?P<month>1[0-2]|0?[1-9])(?:月|[-/])(?P<day>3[01]|[12]\d|0?[1-9])日?\s*"
+        r"(?P<hour>[01]?\d|2[0-3])时(?P<minute>[0-5]?\d)分"
+    )
+    _month_day_chinese_datetime_re: ClassVar[re.Pattern] = re.compile(
+        _text_month_day_re.pattern + r"\s*(?P<hour>[01]?\d|2[0-3])时(?P<minute>[0-5]?\d)分"
     )
 
     def _offset(self, value: Any) -> int:
@@ -99,7 +115,9 @@ class DateMasker:
             except ValueError:
                 return match.group(0)
             if match.group("hour") is None:
-                return self.mask_date(day)
+                suffix = match.string[match.end():]
+                separator = " " if self.calendar_time_text and suffix[:1].isdigit() else ""
+                return self.mask_date(day) + separator
             timestamp = datetime.combine(
                 day,
                 datetime.min.time(),
@@ -109,7 +127,17 @@ class DateMasker:
             )
             return self.mask_datetime(timestamp)
 
-        text = self._text_date_re.sub(replace, value)
+        text = value
+        if self.calendar_time_text:
+            def replace_chinese_datetime(match: re.Match) -> str:
+                try:
+                    timestamp = datetime(**{key: int(number) for key, number in match.groupdict().items()})
+                except ValueError:
+                    return match.group(0)
+                return self.mask_datetime(timestamp)
+            text = self._chinese_datetime_re.sub(replace_chinese_datetime, text)
+        date_pattern = self._extended_date_re if self.calendar_time_text else self._text_date_re
+        text = date_pattern.sub(replace, text)
 
         def replace_month_day(match: re.Match) -> str:
             month = int(match.group("month"))
@@ -126,8 +154,17 @@ class DateMasker:
                 candidates,
                 key=lambda candidate: abs((candidate - self.anchor).days),
             )
-            return self.mask_date(nearest)
+            masked = self.mask_date(nearest)
+            if self.calendar_time_text:
+                groups = match.groupdict()
+                if groups.get("hour") is not None:
+                    return f"{masked} {int(groups['hour']):02d}:{int(groups['minute']):02d}"
+                if match.string[match.end():match.end() + 1].isdigit():
+                    return masked + " "
+            return masked
 
+        if self.calendar_time_text:
+            text = self._month_day_chinese_datetime_re.sub(replace_month_day, text)
         text = self._text_month_day_re.sub(replace_month_day, text)
 
         def replace_month(match: re.Match) -> str:
@@ -138,7 +175,34 @@ class DateMasker:
                 return match.group(0)
             return f"{self.mask_date(first_day)}所在月"
 
-        return self._text_month_re.sub(replace_month, text)
+        month_pattern = self._extended_month_re if self.calendar_time_text else self._text_month_re
+        text = month_pattern.sub(replace_month, text)
+        if self.strict_calendar_text:
+            day = r"(?:3[01]|[12]\d|0?[1-9])"
+            followers = "讯|消息|报道|宣布|发布|表示|称|晚间|早盘|午间|召开|举行"
+            if self.calendar_time_text:
+                followers += "|上午|下午|凌晨|清晨|傍晚|晚|早|午|夜间"
+            text = re.sub(rf"(?<!\d){day}日\s*(?:至|到|—|~)\s*{day}日", "[日期区间]", text)
+            text = re.sub(
+                rf"(?<![\dD+\-]){day}日(?={followers})",
+                "[日期]",
+                text,
+            )
+            text = re.sub(r"(?:星期|礼拜|周)[一二三四五六日天]", "[星期]", text)
+        if self.mask_calendar_fragments:
+            # A fiscal year is not a precise day. Keep its year distance instead
+            # of inventing January 1; month-only prose has no reliable year.
+            text = re.sub(
+                r"(?<!\d)(?P<year>(?:19|20)\d{2})(?=年)",
+                lambda match: f"Y{int(match.group('year')) - self.anchor.year:+d}",
+                text,
+            )
+            text = re.sub(
+                r"(?<![\d一二三四五六七八九十])(?:1[0-2]|0?[1-9]|十一|十二|十|[一二三四五六七八九])月",
+                "[月份]",
+                text,
+            )
+        return text
 
     def mask_obj(self, value: Any) -> Any:
         """Mask absolute dates embedded in nested Agent-visible text."""

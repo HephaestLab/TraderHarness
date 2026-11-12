@@ -76,12 +76,12 @@ def compare_vs_benchmark(
     agent_curve: list[tuple[date, Decimal]],
     benchmark_curve: list[tuple[date, Decimal]],
     initial_cash: Decimal,
+    *,
+    contract_version: int = 1,
 ) -> ComparisonResult:
     """Compare agent performance against benchmark."""
     if not agent_curve or not benchmark_curve:
-        return ComparisonResult(
-            alpha=0.0, information_ratio=0.0, agent_return_pct=0.0, benchmark_return_pct=0.0
-        )
+        return ComparisonResult(alpha=0.0, information_ratio=0.0, agent_return_pct=0.0, benchmark_return_pct=0.0)
 
     initial = float(initial_cash)
     agent_final = float(agent_curve[-1][1])
@@ -94,6 +94,9 @@ def compare_vs_benchmark(
 
     agent_daily = _daily_returns(agent_curve)
     bench_daily = _daily_returns(benchmark_curve)
+    if contract_version == 2 and agent_curve[0][0] == benchmark_curve[0][0]:
+        agent_daily[agent_curve[0][0]] = float(agent_curve[0][1]) / initial - 1
+        bench_daily[benchmark_curve[0][0]] = float(benchmark_curve[0][1]) / initial - 1
 
     common_dates = sorted(set(agent_daily) & set(bench_daily))
     if len(common_dates) < 2:
@@ -122,6 +125,8 @@ def compare_multi_agents(
     engine_result,
     initial_cash: Decimal,
     benchmark_curve: list[tuple[date, Decimal]] | None = None,
+    *,
+    contract_version: int = 2,
 ) -> MultiAgentComparison:
     """Compare multiple agents from a single engine run."""
     comparison = MultiAgentComparison()
@@ -131,11 +136,11 @@ def compare_multi_agents(
         equity_curve = data.get("equity_curve", [])
         trades = data.get("trades", [])
 
-        metrics = calculate_metrics(equity_curve, initial_cash, trades)
+        metrics = calculate_metrics(equity_curve, initial_cash, trades, contract_version=contract_version)
         comparison.metrics[agent_id] = metrics
 
         if benchmark_curve:
-            vs = compare_vs_benchmark(equity_curve, benchmark_curve, initial_cash)
+            vs = compare_vs_benchmark(equity_curve, benchmark_curve, initial_cash, contract_version=contract_version)
             comparison.vs_benchmark[agent_id] = vs
 
     comparison.rank_by("sharpe_ratio")

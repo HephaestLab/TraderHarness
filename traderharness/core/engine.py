@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import Decimal
@@ -20,7 +21,7 @@ import pandas as pd
 
 from traderharness.core.calendar import TradingCalendar
 from traderharness.core.events import EventBus
-from traderharness.core.market_profile import AShareProfile, MarketProfile
+from traderharness.core.market_profile import AShareProfile, MarketProfile, historical_stamp_tax_rate
 from traderharness.core.portfolio import Portfolio, PortfolioView
 from traderharness.data.dividend_manager import DividendManager
 from traderharness.data.news_data_manager import NewsDataManager
@@ -47,6 +48,11 @@ class EngineConfig:
     entity_mask_seed: int | str = 0
     entity_mask_style: str = "permutation"
     cancel_check: Callable[[], bool] | None = None
+    resume_state: dict[str, Any] | None = None
+    checkpoint_callback: Callable[[dict[str, Any]], None] | None = None
+    checkpoint_context: dict[str, Any] = field(default_factory=dict)
+    phase_schedule: bool = False
+    paper_account: Any = None
 
 
 @dataclass
@@ -56,6 +62,7 @@ class EngineResult:
     end_date: date | None = None
     agent_data: dict[str, dict[str, Any]] = field(default_factory=dict)
     failed_agents: dict[str, str] = field(default_factory=dict)
+    data_visibility: dict[str, Any] = field(default_factory=dict)
 
 
 class AgentExecutionError(RuntimeError):
@@ -130,9 +137,7 @@ class MarketData:
                 if has_5min_hook:
                     min5_df = await provider.get_5min_bars(code, start, end)
                     if min5_df is not None and not min5_df.empty:
-                        if "date" in min5_df.columns and not all(
-                            isinstance(d, date) for d in min5_df["date"].head(1)
-                        ):
+                        if "date" in min5_df.columns and not all(isinstance(d, date) for d in min5_df["date"].head(1)):
                             min5_df["date"] = pd.to_datetime(min5_df["date"]).dt.date
                         self._5min_data[code] = min5_df
             if self._data:
@@ -229,6 +234,9 @@ class TradingBus:
         self._conditional_orders: dict[str, dict[str, Any]] = {}
         self._conditional_order_events: list[dict[str, Any]] = []
         self._next_conditional_order_id = 1
+        self._paper_execution = None
+        self._preserve_legacy_bar_order = False
+        self._preserve_legacy_fees = False
 
     @property
     def current_date(self) -> date | None:
@@ -247,6 +255,41 @@ class TradingBus:
         self._traded_today = set()
         self._corporate_actions_today = []
 
+    def export_state(self) -> dict[str, Any]:
+        return deepcopy(
+            {
+                "portfolio": self._portfolio.export_state(),
+                "current_date": self._current_date,
+                "traded_today": self._traded_today,
+                "trade_history": self.trade_history,
+                "day_index": self._day_index,
+                "total_days": self._total_days,
+                "corporate_actions_today": self._corporate_actions_today,
+                "conditional_orders": self._conditional_orders,
+                "conditional_order_events": self._conditional_order_events,
+                "next_conditional_order_id": self._next_conditional_order_id,
+            }
+        )
+
+    def restore_state(self, state: dict[str, Any]) -> None:
+        state = deepcopy(state)
+        self._portfolio.restore_state(state.pop("portfolio"))
+        for key, value in state.items():
+            attribute = key if key == "trade_history" else f"_{key}"
+            if key not in {
+                "current_date",
+                "traded_today",
+                "trade_history",
+                "day_index",
+                "total_days",
+                "corporate_actions_today",
+                "conditional_orders",
+                "conditional_order_events",
+                "next_conditional_order_id",
+            }:
+                raise ValueError(f"unknown bus checkpoint field: {key}")
+            setattr(self, attribute, value)
+
     def get_daily_bars(self, stock_code: str, days: int = 20) -> pd.DataFrame:
         """获取日K线（严格日期隔离：不含当天）。纯内存读取。"""
         df = self._market.get(stock_code)
@@ -262,7 +305,11 @@ class TradingBus:
         if df.empty:
             return df
         if "date" in df.columns:
-            return df[df["date"] == target]
+            df = df[df["date"] == target]
+        if not self._preserve_legacy_bar_order and "datetime" in df.columns:
+            # Parquet row order is not a market clock. Return an ordered view;
+            # never mutate the shared preload or let later rows pick stale fills.
+            df = df.sort_values("datetime", kind="stable")
         return df
 
     def get_stock_price(self, stock_code: str) -> dict | None:
@@ -276,9 +323,7 @@ class TradingBus:
         last = filtered.iloc[-1]
         prev = filtered.iloc[-2] if len(filtered) >= 2 else last
         prev_close = float(prev["close"])
-        change_pct = (
-            ((float(last["close"]) - prev_close) / prev_close * 100) if prev_close != 0 else 0.0
-        )
+        change_pct = ((float(last["close"]) - prev_close) / prev_close * 100) if prev_close != 0 else 0.0
         return {
             "stock_code": stock_code,
             "date": str(last["date"]),
@@ -341,10 +386,19 @@ class TradingBus:
             "midday_close_1": (10 * 60 + 5, 14 * 60 + 50),
             "close_1": (14 * 60 + 35, 14 * 60 + 50),
             "close_2": (14 * 60 + 55, 15 * 60),
+            "paper": (9 * 60 + 35, 15 * 60),
         }
         if window not in ranges:
             raise ValueError(f"无效条件单扫描窗口: {window}")
         return ranges[window]
+
+    def _condition_activation_minute(self, phase: str) -> int:
+        if self._paper_execution is not None:
+            from traderharness.core.paper_execution import MARKET_TIMEZONE
+
+            now = self._paper_execution.now().astimezone(MARKET_TIMEZONE)
+            return now.hour * 60 + now.minute
+        return self._phase_cutoff_minute(phase)
 
     def create_conditional_order(
         self,
@@ -373,8 +427,8 @@ class TradingBus:
             raise ValueError("交易日未设置")
         if side not in {"buy", "sell"}:
             raise ValueError("条件单 action 必须是 buy 或 sell")
-        if comparator not in {"price_lte", "price_gte"}:
-            raise ValueError("条件单 comparator 必须是 price_lte 或 price_gte")
+        if comparator not in {"price_lte", "price_gte", "price_lt", "price_gt"}:
+            raise ValueError("条件单 comparator 必须是 price_lte、price_gte、price_lt 或 price_gt")
         trigger = Decimal(str(trigger_price)).quantize(TWO_PLACES)
         if trigger <= 0:
             raise ValueError("条件单触发价必须大于0")
@@ -406,17 +460,13 @@ class TradingBus:
             "status": "active",
             "created_day_index": self._day_index,
             "created_phase": created_phase,
-            "active_after_minute": self._phase_cutoff_minute(created_phase),
+            "active_after_minute": self._condition_activation_minute(created_phase),
             "not_before_day_index": (
                 int(not_before_day_index) if not_before_day_index is not None else self._day_index
             ),
-            "expires_day_index": (
-                int(expires_day_index) if expires_day_index is not None else None
-            ),
+            "expires_day_index": (int(expires_day_index) if expires_day_index is not None else None),
             "max_positions": int(max_positions) if max_positions is not None else None,
-            "max_position_pct": (
-                float(max_position_pct) if max_position_pct is not None else None
-            ),
+            "max_position_pct": (float(max_position_pct) if max_position_pct is not None else None),
             "revisions": [],
             "attempts": [],
         }
@@ -469,7 +519,7 @@ class TradingBus:
         order["revisions"].append(revision)
         if created_phase:
             order["created_day_index"] = self._day_index
-            order["active_after_minute"] = self._phase_cutoff_minute(created_phase)
+            order["active_after_minute"] = self._condition_activation_minute(created_phase)
         if not_before_day_index is not None:
             order["not_before_day_index"] = int(not_before_day_index)
         self._record_conditional_event("updated", order, revision=revision)
@@ -514,6 +564,10 @@ class TradingBus:
         trigger = Decimal(str(order["trigger_price"]))
         if order["comparator"] == "price_lte":
             return price <= trigger
+        if order["comparator"] == "price_lt":
+            return price < trigger
+        if order["comparator"] == "price_gt":
+            return price > trigger
         return price >= trigger
 
     def _conditional_buy_risk_error(self, order: dict, price: Decimal, timestamp: Any) -> str | None:
@@ -579,19 +633,26 @@ class TradingBus:
             if bars.empty or "datetime" not in bars.columns:
                 continue
             minutes = bars["datetime"].dt.hour * 60 + bars["datetime"].dt.minute
-            visible = bars[(minutes >= start_minute) & (minutes <= end_minute)].sort_values(
-                "datetime", kind="stable"
-            )
+            visible = bars[(minutes >= start_minute) & (minutes <= end_minute)].sort_values("datetime", kind="stable")
             if order["created_day_index"] == self._day_index:
                 visible = visible[
                     (visible["datetime"].dt.hour * 60 + visible["datetime"].dt.minute)
                     > int(order["active_after_minute"])
                 ]
             for _, bar in visible.iterrows():
+                if self._paper_execution is not None:
+                    timestamp = pd.Timestamp(bar["datetime"])
+                    if timestamp > pd.Timestamp(self._paper_execution.now()).tz_localize(None):
+                        continue
+                    last_checked = order.get("last_evaluated_at")
+                    if last_checked is not None and timestamp <= pd.Timestamp(last_checked):
+                        continue
+                    order["last_evaluated_at"] = timestamp.isoformat()
                 price = Decimal(str(bar["close"])).quantize(TWO_PLACES)
                 if self._condition_matches(order, price):
                     candidates.append((bar["datetime"], order["order_id"], price))
-                    break
+                    if self._paper_execution is None:
+                        break
 
         outcomes: list[dict] = []
         for timestamp, order_id, price in sorted(candidates, key=lambda item: (item[0], item[1])):
@@ -652,11 +713,19 @@ class TradingBus:
         if stock_code in self._traded_today:
             return {"success": False, "error": f"{stock_code} 今天已交易过"}
 
+        paper_quote = None
+        if self._paper_execution is not None:
+            paper_quote = self._paper_execution.validate(self, stock_code, window, _execution_time)
+            if not paper_quote["success"]:
+                return paper_quote
+
         if _execution_price is not None:
             condition = self._conditional_orders.get(str(_conditional_order_id))
             if condition is None or condition.get("status") != "active":
                 return {"success": False, "error": "无效的内部条件单成交上下文"}
             price = Decimal(str(_execution_price)).quantize(TWO_PLACES)
+        elif paper_quote is not None:
+            price = paper_quote["price"]
         else:
             price = self.get_execution_price(stock_code, window)
         if price is None:
@@ -691,9 +760,7 @@ class TradingBus:
                 qty = self._profile.round_lot(quantity)
                 if qty <= 0:
                     return {"success": False, "error": f"买入数量 {quantity} 不足1手（100股）"}
-                trade = self._portfolio.buy(
-                    stock_code, stock_name or stock_code, price, qty, self._current_date
-                )
+                trade = self._portfolio.buy(stock_code, stock_name or stock_code, price, qty, self._current_date)
             elif side == "sell":
                 pos = self._portfolio.positions.get(stock_code)
                 if pos is None:
@@ -703,21 +770,27 @@ class TradingBus:
                 if qty <= 0:
                     return {"success": False, "error": f"{stock_code} T+1限制，今日无可卖数量"}
                 avg_cost = pos.avg_cost
-                trade = self._portfolio.sell(stock_code, price, qty, self._current_date)
+                tax_rate = (
+                    Decimal("0.001") if self._preserve_legacy_fees else historical_stamp_tax_rate(self._current_date)
+                )
+                trade = self._portfolio.sell(stock_code, price, qty, self._current_date, stamp_tax_rate=tax_rate)
                 trade["pnl"] = float(trade["net_income"]) - float(avg_cost * qty)
             else:
                 return {"success": False, "error": f"无效操作: {side}"}
         except ValueError as e:
             return {"success": False, "error": str(e)}
 
+        if paper_quote is not None:
+            _execution_time = paper_quote["submitted_at"]
+            trade["quote_as_of"] = paper_quote["quote_as_of"]
+            trade["submitted_at"] = paper_quote["submitted_at"].isoformat()
+            trade["execution_mode"] = "paper_live"
         trade["signal_reasoning"] = reasoning
         trade["window"] = window
         trade["date"] = str(self._current_date)
         if _execution_time is not None:
             trade["execution_time"] = (
-                _execution_time.strftime("%H:%M:%S")
-                if hasattr(_execution_time, "strftime")
-                else str(_execution_time)
+                _execution_time.strftime("%H:%M:%S") if hasattr(_execution_time, "strftime") else str(_execution_time)
             )
             trade["execution_day_index"] = self._day_index
         if _conditional_order_id is not None:
@@ -771,6 +844,21 @@ class BacktestEngine:
         warmup_days: int = 0,
     ) -> EngineResult:
         breakpoints_set = set(breakpoints) if breakpoints else set()
+        from traderharness.data.news_load_policy import (
+            CURRENT_NEWS_LOAD_POLICY,
+            LEGACY_NEWS_LOAD_POLICY,
+            validate_news_load_policy,
+        )
+
+        players = [getattr(getattr(agent, "llm_client", None), "_player", None) for agent in agents]
+        is_recorded_replay = bool(players) and all(player is not None for player in players)
+        news_load_policy = CURRENT_NEWS_LOAD_POLICY
+        if is_recorded_replay:
+            policies = {validate_news_load_policy(getattr(player, "news_load_policy", LEGACY_NEWS_LOAD_POLICY))
+                        for player in players}
+            if len(policies) != 1:
+                raise ValueError("Conflicting news load policy declarations between replay agents")
+            news_load_policy = policies.pop()
 
         # Local production runs fail closed before loading hundreds of
         # millions of rows. Test/replay providers remain injectable and are
@@ -779,16 +867,20 @@ class BacktestEngine:
             from traderharness.data.coverage import DatasetCoverage
             from traderharness.paths import dataset_dir as default_dataset_dir
 
-            coverage_root = (
-                Path(self._config.dataset_dir)
-                if self._config.dataset_dir
-                else default_dataset_dir()
-            )
+            coverage_root = Path(self._config.dataset_dir) if self._config.dataset_dir else default_dataset_dir()
+            # Old recordings/checkpoints retain their original contract. New
+            # production runs must validate all enabled sources before any turn.
+            if not is_recorded_replay and not self._config.resume_state and not self._config.paper_account:
+                from traderharness.data.preflight import require_backtest_data
+
+                require_backtest_data(coverage_root, start_date, end_date,
+                                      [{'allowed_tools': getattr(agent, 'allowed_tools', [])} for agent in agents])
             require_minute = (coverage_root / "5min_clean").is_dir()
             DatasetCoverage(coverage_root).assert_backtest_ready(
                 start_date,
                 end_date,
                 require_minute=require_minute,
+                validate_minute_integrity=not is_recorded_replay,
             )
 
         if warmup_days > 0:
@@ -819,12 +911,13 @@ class BacktestEngine:
         # Load news, dividend, and fundamentals data.
         # Skip when a test provider has no dataset directory.
         if self._config.dataset_dir or not self._data_provider:
-            self._news_manager.load(start_date=start_date, end_date=end_date)
+            self._news_manager.load(start_date=start_date, end_date=end_date, news_load_policy=news_load_policy)
             self._dividend_manager.load()
         else:
             # Test mode with simple provider — don't load heavy auxiliary data
             pass
 
+        self._business_segments_v13_df = None
         # Load fundamentals, business segments, valuation
         from traderharness.paths import dataset_dir as default_dataset_dir
 
@@ -864,6 +957,11 @@ class BacktestEngine:
                     else 0,
                 )
 
+            if any(getattr(agent, 'prompt_contract_version', None) == 'v13' for agent in agents):
+                from traderharness.data.business_segments import load_segments
+
+                self._business_segments_v13_df = load_segments(dataset_dir, include_snapshots=True)
+
             valuation_path = dataset_dir / "valuation.parquet"
             self._valuation_df = pd.DataFrame()
             if valuation_path.exists():
@@ -872,15 +970,11 @@ class BacktestEngine:
                     if pd.api.types.is_datetime64_any_dtype(self._valuation_df["date"]):
                         self._valuation_df["date"] = self._valuation_df["date"].dt.date
                     else:
-                        self._valuation_df["date"] = pd.to_datetime(
-                            self._valuation_df["date"]
-                        ).dt.date
+                        self._valuation_df["date"] = pd.to_datetime(self._valuation_df["date"]).dt.date
                 logger.info(
                     "Valuation loaded: %d rows, %d stocks",
                     len(self._valuation_df),
-                    self._valuation_df["stock_code"].nunique()
-                    if "stock_code" in self._valuation_df.columns
-                    else 0,
+                    self._valuation_df["stock_code"].nunique() if "stock_code" in self._valuation_df.columns else 0,
                 )
 
         # 为每个 agent 创建独立 portfolio + bus（共享同一份 market_data）
@@ -907,9 +1001,7 @@ class BacktestEngine:
             ):
                 for code, group in announcements.groupby("stock_code"):
                     aliases[str(code)] = {
-                        str(value).strip()
-                        for value in group["stock_name"].dropna().unique()
-                        if str(value).strip()
+                        str(value).strip() for value in group["stock_name"].dropna().unique() if str(value).strip()
                     }
             # Output scrubbing uses the canonical full announcement table so
             # historical names (四川金顶 while the registry says ST金顶) are still
@@ -927,8 +1019,87 @@ class BacktestEngine:
                 sanitize_aliases=build_alias_map(registry, canonical_announcements),
                 seed=self._config.entity_mask_seed,
                 style=self._config.entity_mask_style,
+                safe_egress=all(
+                    getattr(agent, "prompt_contract_version", None) in {
+                        "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13"
+                    }
+                    for agent in agents
+                ),
+                preserve_quantities=all(
+                    getattr(agent, "prompt_contract_version", None) in {"v8", "v9", "v10", "v11", "v12", "v13"}
+                    for agent in agents
+                ),
             )
         self._entity_masker = entity_masker
+
+        if self._config.paper_account is not None and (
+            not self._config.phase_schedule
+            or self._config.mask_entities
+            or len(agents) != 1
+            or start_date != end_date
+            or self._config.resume_state is not None
+        ):
+            raise ValueError("Continuous paper state requires one unmasked account day with phase scheduling")
+
+        checkpoint_enabled = self._config.resume_state is not None or self._config.checkpoint_callback is not None
+        checkpoint_contract = None
+        data_fingerprint = None
+        completed_days = 0
+        if checkpoint_enabled:
+            from traderharness.core.checkpoint import frame_digest, state_digest
+
+            for agent in agents:
+                if any(
+                    not callable(getattr(agent, method, None))
+                    for method in ("checkpoint_identity", "export_state", "restore_state")
+                ):
+                    raise ValueError(f"Agent {agent.agent_id} does not support durable checkpoints")
+            checkpoint_contract = state_digest(
+                {
+                    "engine_contract": 1,
+                    "start_date": start_date,
+                    "end_date": end_date,
+                    "trading_days": trading_days,
+                    "initial_cash": self._config.initial_cash,
+                    "mask_entities": self._config.mask_entities,
+                    "entity_seed": self._config.entity_mask_seed,
+                    "entity_style": self._config.entity_mask_style,
+                    "profile": {
+                        "class": f"{type(self._profile).__module__}.{type(self._profile).__qualname__}",
+                        "state": vars(self._profile),
+                    },
+                    "agents": [(agent.agent_id, agent.checkpoint_identity()) for agent in agents],
+                    "context": self._config.checkpoint_context,
+                    **({"phase_schedule": True} if self._config.phase_schedule else {}),
+                }
+            )
+            frames = [(f"daily:{code}", frame) for code, frame in sorted(market_data._data.items())]
+            frames += [(f"minute:{code}", frame) for code, frame in sorted(market_data._5min_data.items())]
+            frames += [
+                ("news", self._news_manager.news),
+                ("announcements", self._news_manager.announcements),
+                ("dividends", self._dividend_manager._dividends),
+                ("fundamentals", self._fundamentals_df),
+                ("segments", self._business_segments_df),
+                ("valuation", self._valuation_df),
+            ]
+            if self._business_segments_v13_df is not None:
+                frames.append(('segments_v13', self._business_segments_v13_df))
+            data_fingerprint = frame_digest(frames)
+            if self._config.resume_state is not None:
+                state = self._config.resume_state
+                if state.get("schema") != "engine-day-v1" or state.get("contract") != checkpoint_contract:
+                    raise ValueError("checkpoint configuration does not match this run")
+                if state.get("data_fingerprint") != data_fingerprint:
+                    raise ValueError("checkpoint data changed; restart as a new experiment")
+                completed_days = state["completed_days"]
+                if (
+                    not isinstance(completed_days, int)
+                    or not 1 <= completed_days <= len(trading_days)
+                    or state["completed_date"] != trading_days[completed_days - 1]
+                    or set(state["agents"]) != {agent.agent_id for agent in agents}
+                ):
+                    raise ValueError("invalid completed-day checkpoint")
 
         for agent in agents:
             portfolio = Portfolio(self._config.initial_cash)
@@ -940,6 +1111,29 @@ class BacktestEngine:
                 event_bus=self._event_bus,
             )
             buses[agent.agent_id]._entity_masker = entity_masker
+            buses[agent.agent_id]._preserve_legacy_fees = getattr(agent, "prompt_contract_version", None) in {
+                "v1",
+                "v2",
+                "v3",
+                "v4",
+                "v5",
+                "v6",
+                "v7",
+            }
+            buses[agent.agent_id]._preserve_legacy_bar_order = getattr(agent, "prompt_contract_version", None) in {
+                "v1",
+                "v2",
+                "v3",
+                "v4",
+                "v5",
+                "v6",
+            }
+            if self._config.paper_account is not None:
+                self._config.paper_account.attach(agent, buses[agent.agent_id])
+            if self._config.resume_state is not None:
+                saved = self._config.resume_state["agents"][agent.agent_id]
+                buses[agent.agent_id].restore_state(saved["bus"])
+                agent.restore_state(saved["agent"])
 
         self._check_knowledge_cutoff(end_date)
         self._event_bus.emit(
@@ -949,10 +1143,11 @@ class BacktestEngine:
             total_days=len(trading_days),
         )
 
-        completed_days = 0
         cancelled = False
         agent_errors: dict[str, BaseException] = {}
         for day_idx, current_date in enumerate(trading_days):
+            if day_idx < completed_days:
+                continue
             if self._config.cancel_check is not None and self._config.cancel_check():
                 cancelled = True
                 break
@@ -961,17 +1156,29 @@ class BacktestEngine:
             # Phase 1: Set date + attach news manager for all agents
             for agent in agents:
                 bus = buses[agent.agent_id]
-                bus._set_date(current_date)
-                bus._day_index = day_idx
-                bus._total_days = len(trading_days)
+                if self._config.paper_account is not None:
+                    self._config.paper_account.begin_day(
+                        agent, bus, current_date, self._calendar, self._dividend_manager
+                    )
+                else:
+                    bus._set_date(current_date)
+                    bus._day_index = day_idx
+                    bus._total_days = len(trading_days)
                 bus._news_manager = self._news_manager
                 bus._fundamentals_df = self._fundamentals_df
-                bus._business_segments_df = self._business_segments_df
+                bus._business_segments_df = (
+                    self._business_segments_v13_df
+                    if getattr(agent, 'prompt_contract_version', None) == 'v13'
+                    and self._business_segments_v13_df is not None
+                    else self._business_segments_df
+                )
                 bus._valuation_df = self._valuation_df
 
             # Phase 2: Corporate actions (after _set_date, before trading)
             for agent in agents:
                 portfolio = portfolios[agent.agent_id]
+                if self._config.paper_account is not None:
+                    continue  # Account day initialization catches up corporate actions exactly once.
                 actions = self._dividend_manager.process_day(current_date, portfolio)
                 if actions:
                     buses[agent.agent_id]._corporate_actions_today = actions
@@ -982,16 +1189,17 @@ class BacktestEngine:
             # results and morning briefs stay fingerprint-stable for replay:
             # concurrent asyncio.gather previously raced on shared DataFrame
             # views and made multi-agent cassettes unreproducible.
-            for agent in agents:
-                bus = buses[agent.agent_id]
-                try:
-                    await agent.on_day(bus, current_date)
-                except Exception as exc:
-                    logger.exception("Agent %s error on %s", agent.agent_id, current_date)
-                    # Fail closed: never let an agent exception vanish silently.
-                    # Keep the first failure per agent (most informative root
-                    # cause); remaining agents still run independently.
-                    agent_errors.setdefault(agent.agent_id, exc)
+            if self._config.phase_schedule:
+                await self._run_phases(agents, buses, current_date, agent_errors)
+            else:
+                for agent in agents:
+                    bus = buses[agent.agent_id]
+                    try:
+                        await agent.on_day(bus, current_date)
+                    except Exception as exc:
+                        logger.exception("Agent %s error on %s", agent.agent_id, current_date)
+                        # Keep the first error, while independent agents continue.
+                        agent_errors.setdefault(agent.agent_id, exc)
 
             # 日终：用收盘价记录权益
             day_equity: dict[str, dict[str, float]] = {}
@@ -1008,10 +1216,15 @@ class BacktestEngine:
                 equity = float(portfolio.equity_curve[-1][1])
                 day_equity[agent.agent_id] = {
                     "equity": equity,
-                    "return_pct": (equity - initial_cash) / initial_cash * 100
-                    if initial_cash > 0
-                    else 0.0,
+                    "return_pct": (equity - initial_cash) / initial_cash * 100 if initial_cash > 0 else 0.0,
                 }
+
+            if (
+                self._config.paper_account is not None
+                and not agent_errors
+                and not (self._config.cancel_check and self._config.cancel_check())
+            ):
+                self._config.paper_account.save(operation={"type": "settlement"}, completed=True, status="waiting")
 
             self._event_bus.emit(
                 "day_end",
@@ -1021,6 +1234,26 @@ class BacktestEngine:
                 equity=day_equity,
             )
             completed_days += 1
+
+            # A stopped/failed partial day is never promoted to a recoverable day.
+            if (
+                self._config.checkpoint_callback is not None
+                and not agent_errors
+                and not (self._config.cancel_check and self._config.cancel_check())
+            ):
+                self._config.checkpoint_callback(
+                    {
+                        "schema": "engine-day-v1",
+                        "contract": checkpoint_contract,
+                        "data_fingerprint": data_fingerprint,
+                        "completed_days": completed_days,
+                        "completed_date": current_date,
+                        "agents": {
+                            agent.agent_id: {"bus": buses[agent.agent_id].export_state(), "agent": agent.export_state()}
+                            for agent in agents
+                        },
+                    }
+                )
 
             if current_date in breakpoints_set:
                 self._event_bus.emit("breakpoint_hit", date=current_date)
@@ -1035,6 +1268,17 @@ class BacktestEngine:
             trading_days=completed_days,
             start_date=start_date,
             end_date=end_date,
+            data_visibility={
+                "news": {"load_policy": news_load_policy},
+                "announcements": {
+                    "policy": self._news_manager.announcements.attrs.get(
+                        "visibility_policy", "no_announcements_loaded"
+                    ),
+                    "legacy_date_precision_rows": self._news_manager.announcements.attrs.get(
+                        "legacy_date_precision_rows", 0
+                    ),
+                }
+            },
         )
         for agent in agents:
             portfolio = portfolios[agent.agent_id]
@@ -1086,6 +1330,34 @@ class BacktestEngine:
             ) from first_exc
 
         return result
+
+    async def _run_phases(self, agents, buses, current_date, agent_errors) -> None:
+        """Advance all paper agents through each stage, never concurrently."""
+        streams = {}
+        try:
+            for agent in agents:
+                try:
+                    streams[agent.agent_id] = agent.iter_day(buses[agent.agent_id], current_date)
+                except Exception as exc:
+                    agent_errors.setdefault(agent.agent_id, exc)
+            for stage in ("pre_market", "open_1", "open_2", "close_1", "close_2", "settlement"):
+                for agent_id, stream in streams.items():
+                    if agent_id in agent_errors:
+                        continue
+                    if self._config.cancel_check is not None and self._config.cancel_check():
+                        return
+                    try:
+                        actual = await anext(stream)
+                        if actual != stage:
+                            raise ValueError(f"Agent phase mismatch: expected {stage}, got {actual}")
+                        if self._config.paper_account is not None:
+                            self._config.paper_account.save(operation={"type": "phase_completed", "phase": stage})
+                    except Exception as exc:
+                        logger.exception("Agent %s error in %s on %s", agent_id, stage, current_date)
+                        agent_errors.setdefault(agent_id, exc)
+        finally:
+            for stream in streams.values():
+                await stream.aclose()
 
     @staticmethod
     def _check_knowledge_cutoff(end_date: date) -> None:

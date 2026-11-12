@@ -14,6 +14,11 @@ Dataset: https://huggingface.co/datasets/ANTICH/traderharness-ashare-5y
 
 - [Overview](https://hephaestlab.github.io/TraderHarness/): Product scope and evaluation guarantees
 - [Quickstart](https://hephaestlab.github.io/TraderHarness/quickstart/): Install, dataset, replay demo, and UI
+- [Codex Skill](https://hephaestlab.github.io/TraderHarness/codex-skill/): Independent installation, frozen natural-language strategies, Codex-hosted masked backtests and evidence review; new workflows currently require source or a matching acceptance bundle
+- [Background execution and model selection](https://hephaestlab.github.io/TraderHarness/background-execution/): Independent local Codex execution, per-agent model and reasoning effort, durable budgets, pause/recovery, Windows login startup and notifications; requires the matching source or Skill acceptance bundle
+- [Strategy optimization](https://hephaestlab.github.io/TraderHarness/strategy-optimization/): Bounded baseline, candidate and held-out comparisons; complete trade review and explicit insufficient-evidence outcomes
+- [Understanding results](https://hephaestlab.github.io/TraderHarness/metrics/): Initial-capital drawdown, benchmark base, historical fees, sampled concentration and short-sample interpretation
+- [Continuous paper accounts](https://hephaestlab.github.io/TraderHarness/continuous-paper/): Persistent simulated cash, positions, memory and protective orders; pause/recovery and explicit real-market acceptance status
 - [How to backtest LLM trading agents without look-ahead bias](https://hephaestlab.github.io/TraderHarness/guides/agent-stock-backtesting/): English evaluation contract for point-in-time data, fair execution, deterministic replay, and auditable trajectories
 - [Agent 炒股如何回测？](https://hephaestlab.github.io/TraderHarness/zh/guides/agent-stock-backtesting/): 中文 AI / LLM 股票交易 Agent 回测指南，覆盖时点数据、模型记忆污染、渐进撮合、轨迹回放、结果审计和 A 股运行示例
 - [Architecture](https://hephaestlab.github.io/TraderHarness/architecture/): Engine invariants and replay contract

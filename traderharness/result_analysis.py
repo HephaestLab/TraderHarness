@@ -32,16 +32,16 @@ def _real_date(anchor: str, masked: Any) -> str:
     return text
 
 
-def _daily_curve(curve: list[list[Any]]) -> list[dict[str, Any]]:
+def _daily_curve(curve: list[list[Any]], initial_cash: float | None = None) -> list[dict[str, Any]]:
     if not curve:
         return []
-    peak = _number(curve[0][1])
+    peak = _number(curve[0][1]) if initial_cash is None else initial_cash
     previous = peak
     rows = []
     for index, point in enumerate(curve):
         current = _number(point[1])
         peak = max(peak, current)
-        daily_return = 0.0 if index == 0 or previous == 0 else (current / previous - 1) * 100
+        daily_return = 0.0 if (index == 0 and initial_cash is None) or previous == 0 else (current / previous - 1) * 100
         drawdown = 0.0 if peak == 0 else (current / peak - 1) * 100
         rows.append(
             {
@@ -229,11 +229,7 @@ def _security_performance(trades: list[Any]) -> list[dict[str, Any]]:
             allocated_quantity = min(quantity, open_quantity)
             average_cost = bucket["_open_cost"] / open_quantity if open_quantity else 0.0
             allocated_cost = average_cost * allocated_quantity
-            allocated_buy_fees = (
-                bucket["_open_buy_fees"] / open_quantity * allocated_quantity
-                if open_quantity
-                else 0.0
-            )
+            allocated_buy_fees = bucket["_open_buy_fees"] / open_quantity * allocated_quantity if open_quantity else 0.0
             net_income = _number(trade.get("net_income"), amount - fee)
             if trade.get("pnl") is not None:
                 engine_pnl = _number(trade.get("pnl"))
@@ -246,9 +242,7 @@ def _security_performance(trades: list[Any]) -> list[dict[str, Any]]:
             bucket["realized_cost_basis"] += realized_cost
             bucket["_open_quantity"] = max(0, open_quantity - quantity)
             bucket["_open_cost"] = max(0.0, bucket["_open_cost"] - allocated_cost)
-            bucket["_open_buy_fees"] = max(
-                0.0, bucket["_open_buy_fees"] - allocated_buy_fees
-            )
+            bucket["_open_buy_fees"] = max(0.0, bucket["_open_buy_fees"] - allocated_buy_fees)
 
     rows = []
     for bucket in buckets.values():
@@ -264,9 +258,7 @@ def _security_performance(trades: list[Any]) -> list[dict[str, Any]]:
                 "fees": round(bucket["fees"], 2),
                 "realized_pnl": round(bucket["realized_pnl"], 2),
                 "realized_cost_basis": round(cost_basis, 2),
-                "realized_return_pct": round(bucket["realized_pnl"] / cost_basis * 100, 2)
-                if cost_basis
-                else None,
+                "realized_return_pct": round(bucket["realized_pnl"] / cost_basis * 100, 2) if cost_basis else None,
                 "status": "open" if open_quantity else "closed",
             }
         )
@@ -296,6 +288,7 @@ def _matches_order(tool: dict[str, Any], marker: dict[str, Any], code: str) -> b
 def _agent_analysis(
     agent: dict[str, Any],
     evaluation_bars: EvaluationBarProvider | None = None,
+    initial_cash: float | None = None,
 ) -> dict[str, Any]:
     trajectory = agent.get("trajectory") or {}
     steps = trajectory.get("steps") or []
@@ -356,6 +349,8 @@ def _agent_analysis(
                 "sub_window": data.get("sub_window"),
             }
             bucket["tool_indices"].append(len(tools))
+            if "displayed_content" in data:
+                tool["displayed_content"] = data["displayed_content"]
             tools.append(tool)
             usage[name] += 1
             if name in {"get_kline", "get_kline_5min"} and isinstance(result, dict):
@@ -381,41 +376,72 @@ def _agent_analysis(
         code = str(trade.get("stock_code") or trade.get("code") or "")
         marker = _trade_marker(trade)
         security = securities.get(code, {"bars": []})
+        conditional_id = trade.get("conditional_order_id")
         if not security.get("bars") and evaluation_bars is not None and code:
             _backfill_evaluation_bars(code, marker["date"], security, evaluation_bars)
         order_tool_index = next(
             (
                 index
                 for index, tool in enumerate(tools)
-                if index not in matched_orders and _matches_order(tool, marker, code)
+                if not conditional_id and index not in matched_orders and _matches_order(tool, marker, code)
             ),
             None,
         )
         if order_tool_index is not None:
             matched_orders.add(order_tool_index)
-            order_step = tools[order_tool_index].get("step")
-        else:
-            order_step = None
 
+        origin_tool_index = next(
+            (
+                index
+                for index, tool in enumerate(tools)
+                if conditional_id
+                and isinstance(tool.get("result"), dict)
+                and tool["result"].get("protective_conditional_order_id") == conditional_id
+                and str(tool["args"].get("stock_code") or "") == code
+            ),
+            None,
+        )
+        linked_tool = (
+            tools[origin_tool_index]
+            if origin_tool_index is not None
+            else (tools[order_tool_index] if order_tool_index is not None else None)
+        )
         candidates = [
             index
             for index, decision in enumerate(decisions)
-            if decision["date"] == marker["date"]
-            and (
-                order_step is None
-                or decision.get("step") is None
-                or decision["step"] <= order_step
-            )
+            if linked_tool is not None
+            and decision["date"] == linked_tool["date"]
+            and linked_tool.get("step") is not None
+            and decision.get("step") is not None
+            and decision["step"] <= linked_tool["step"]
         ]
-        window = marker["window"]
+        window = linked_tool.get("sub_window") if conditional_id and linked_tool else marker["window"]
         if window:
             phase = "close_window" if window.startswith("close") else "open_window"
             phase_candidates = [index for index in candidates if decisions[index]["phase"] == phase]
             if phase_candidates:
                 candidates = phase_candidates
-        decision_indices = candidates[-3:]
+        decision_indices = candidates[-1:]
+        conditional_order = next(
+            (
+                order
+                for order in agent.get("conditional_orders", [])
+                if conditional_id and order.get("order_id") == conditional_id
+            ),
+            None,
+        )
+        conditional_events = [
+            event
+            for event in agent.get("conditional_order_events", [])
+            if conditional_id and event.get("order_id") == conditional_id
+        ]
         bars = _trade_bars(security.get("bars") or [], marker["date"])
-        evidence_parts = (bool(bars), bool(decision_indices), order_tool_index is not None)
+        execution_evidence = order_tool_index is not None or (
+            origin_tool_index is not None
+            and conditional_order is not None
+            and any(event.get("event_type") == "triggered" for event in conditional_events)
+        )
+        evidence_parts = (bool(bars), bool(decision_indices), execution_evidence)
         evidence_status = "complete" if all(evidence_parts) else "partial"
         trade_reviews.append(
             {
@@ -427,6 +453,9 @@ def _agent_analysis(
                 "bars_source": _bars_source(bars),
                 "decision_indices": decision_indices,
                 "order_tool_index": order_tool_index,
+                "origin_tool_index": origin_tool_index,
+                "conditional_order": conditional_order,
+                "conditional_events": conditional_events,
                 "evidence_status": evidence_status,
             }
         )
@@ -435,7 +464,7 @@ def _agent_analysis(
         "metrics": agent.get("metrics") or {},
         "behavior": agent.get("behavior") or {},
         "vs_benchmark": agent.get("vs_benchmark") or {},
-        "daily": _daily_curve(agent.get("equity_curve") or []),
+        "daily": _daily_curve(agent.get("equity_curve") or [], initial_cash),
         "trades": trades,
         "conditional_orders": agent.get("conditional_orders") or [],
         "conditional_order_events": agent.get("conditional_order_events") or [],
@@ -545,6 +574,38 @@ class MarketDatasetBarSource:
         ]
 
 
+def zero_order_diagnosis(tools: list[dict], trades: list[dict]) -> dict | None:
+    if trades:
+        return None
+    orders = [t for t in tools if t.get('name') == 'place_order']
+    business = [t for t in tools if t.get('name') == 'get_business_segments']
+    missing = 0
+    for tool in business:
+        result = tool.get('result')
+        if not isinstance(result, dict):
+            continue
+        segments = result.get('segments')
+        if isinstance(segments, list) and not any(
+            isinstance(s.get('name'), str) and s['name'].strip() for s in segments if isinstance(s, dict)
+        ):
+            missing += 1
+        elif result.get('data_quality', {}).get('status') == 'unavailable':
+            missing += 1
+    return {
+        'evidence_status':'recorded_calls' if tools else 'missing',
+        'order_attempts':len(orders),
+        'rejected_orders':sum(isinstance(t.get('result'), dict) and
+            (t['result'].get('success') is False or bool(t['result'].get('error'))) for t in orders),
+        'conditional_submissions':sum(t.get('name') == 'manage_conditional_order' and
+            t.get('args', {}).get('operation') == 'create' for t in tools),
+        'tool_calls':len(tools), 'business_queries':len(business), 'business_unavailable':missing,
+        'intraday_research_calls':sum(t.get('phase') in {'open_window','close_window'} and
+            t.get('name') not in {'complete_phase','finish_day','place_order','manage_conditional_order'}
+            for t in tools),
+        'reported_gaps':[gap for t in tools[-40:] for gap in t.get('args', {}).get('research_gaps', [])][-6:],
+    }
+
+
 def build_result_analysis(
     document: dict[str, Any],
     *,
@@ -557,11 +618,15 @@ def build_result_analysis(
     trade reviews simply keep whatever bars the agent's own tool calls
     produced, exactly as before.
     """
+    config = document.get("config") or {}
+    initial_cash = _number(config.get("initial_cash")) if config.get("metrics_contract_version") == 2 else None
     agents = {
-        str(agent_id): _agent_analysis(agent, evaluation_bars)
+        str(agent_id): _agent_analysis(agent, evaluation_bars, initial_cash)
         for agent_id, agent in (document.get("agent_data") or {}).items()
         if isinstance(agent, dict)
     }
+    for agent in agents.values():
+        agent['zero_order_diagnosis'] = zero_order_diagnosis(agent['tools'], agent['trades'])
     benchmark = document.get("benchmark") or {}
     return {
         "status": document.get("status", "done"),
@@ -569,9 +634,10 @@ def build_result_analysis(
         "end_date": document.get("end_date") or document.get("config", {}).get("end_date"),
         "trading_days": document.get("trading_days", 0),
         "config": document.get("config") or {},
+        "codex": document.get("codex") if isinstance(document.get("codex"), dict) else None,
         "benchmark": {
             "name": benchmark.get("name", "CSI 300"),
-            "daily": _daily_curve(benchmark.get("equity_curve") or []),
+            "daily": _daily_curve(benchmark.get("equity_curve") or [], initial_cash),
         },
         "agents": agents,
         "comparison": build_comparison(agents),

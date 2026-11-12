@@ -9,6 +9,33 @@ from datetime import date, timedelta
 # exchanges remain closed on those weekends, so both sets are market closures.
 # Format: year -> (holiday closures, weekend make-up closures)
 _CALENDAR_DATA: dict[int, tuple[set[date], set[date]]] = {
+    # SSE annual notices [2020] 48 and [2021] 37. Only weekday closures
+    # need listing: weekend make-up workdays are excluded by weekday below.
+    # https://www.sse.com.cn/disclosure/announcement/general/c/c_20201224_5286949.shtml
+    # https://www.sse.com.cn/disclosure/announcement/general/c/c_20211220_5662606.shtml
+    2021: (
+        {
+            date(2021, 1, 1),
+            *(date(2021, 2, d) for d in (11, 12, 15, 16, 17)),
+            date(2021, 4, 5),
+            *(date(2021, 5, d) for d in (3, 4, 5)),
+            date(2021, 6, 14),
+            date(2021, 9, 20), date(2021, 9, 21),
+            *(date(2021, 10, d) for d in (1, 4, 5, 6, 7)),
+        },
+        set(),
+    ),
+    2022: (
+        {
+            date(2022, 1, 3), date(2022, 1, 31),
+            *(date(2022, 2, d) for d in (1, 2, 3, 4)),
+            date(2022, 4, 4), date(2022, 4, 5),
+            *(date(2022, 5, d) for d in (2, 3, 4)),
+            date(2022, 6, 3), date(2022, 9, 12),
+            *(date(2022, 10, d) for d in (3, 4, 5, 6, 7)),
+        },
+        set(),
+    ),
     2023: (
         {
             # 元旦
@@ -104,9 +131,9 @@ _CALENDAR_DATA: dict[int, tuple[set[date], set[date]]] = {
             date(2025, 5, 1),
             date(2025, 5, 2),
             date(2025, 5, 5),
-            # 端午
-            date(2025, 5, 30),
-            date(2025, 5, 31),
+            # SSE notice [2025] No. 22: May 31–June 2 closed; May 30 open.
+            # https://www.sse.com.cn/disclosure/announcement/general/c/c_20250522_10779724.shtml
+            date(2025, 6, 2),
             # 中秋+国庆
             date(2025, 10, 1),
             date(2025, 10, 2),

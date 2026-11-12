@@ -14,7 +14,7 @@ from traderharness.result_analysis import build_comparison
 RESULTS_DIR = results_dir()
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 SUMMARY_SCHEMA_VERSION = 1
-ANALYSIS_SUMMARY_SCHEMA_VERSION = 1
+ANALYSIS_SUMMARY_SCHEMA_VERSION = 3
 logger = logging.getLogger(__name__)
 
 
@@ -48,6 +48,8 @@ def result_analysis_summary_path(path: Path) -> Path:
 
 def compact_result_analysis(analysis: dict[str, Any]) -> dict[str, Any]:
     """Drop full trajectory indexes while retaining each trade's linked evidence."""
+    if analysis.get("detail") == "summary":
+        return analysis
     for agent in analysis.get("agents", {}).values():
         decisions = agent.get("decisions") or []
         tools = agent.get("tools") or []
@@ -62,6 +64,11 @@ def compact_result_analysis(analysis: dict[str, Any]) -> dict[str, Any]:
                 tools[order_index]
                 if isinstance(order_index, int) and 0 <= order_index < len(tools)
                 else None
+            )
+            origin_index = review.get("origin_tool_index")
+            review["origin_tool"] = (
+                tools[origin_index]
+                if isinstance(origin_index, int) and 0 <= origin_index < len(tools) else None
             )
         agent["days"] = []
         agent["decisions"] = []

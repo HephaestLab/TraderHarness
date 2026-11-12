@@ -76,3 +76,54 @@ class TestToolRegistry:
         result = await reg.execute("news", {}, ctx)
 
         assert result["content"] == "会议将于D+1召开"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("policy,expected", [("exact_v1", "688041.SH"), ("unmasked_exchange_suffix_v2", "688041")])
+    async def test_resolution_uses_internal_copy_and_preserves_visible_audit(self, monkeypatch, policy, expected):
+        import pandas as pd
+
+        import traderharness.tools.registry as registry_module
+
+        seen = {}
+        async def handler(params, ctx):
+            seen["handler"] = dict(params)
+            return {"stock_code": params["stock_code"]}
+        async def executor(name, params, ctx, execute):
+            seen["executor"] = dict(params)
+            return await execute()
+        def evidence(name, params, result, ctx):
+            seen["evidence"] = dict(params)
+            return result
+        monkeypatch.setattr(registry_module, "attach_evidence", evidence)
+        ctx = _make_ctx()
+        ctx.security_resolution_policy = policy
+        ctx.preloaded_daily = {"688041": pd.DataFrame()}
+        ctx.tool_executor = executor
+        reg = ToolRegistry()
+        reg.register(ToolDefinition(name="echo", description="", parameters={}, handler=handler))
+        arguments = {"stock_code": "688041.SH", "literal": "keep 688041.SH"}
+
+        result = await reg.execute("echo", arguments, ctx)
+
+        assert result["stock_code"] == expected
+        assert seen["handler"] == {**arguments, "stock_code": expected}
+        assert seen["executor"] == arguments == seen["evidence"]
+        assert arguments == {"stock_code": "688041.SH", "literal": "keep 688041.SH"}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("style", ["opaque", "permutation"])
+    async def test_suffix_policy_preserves_native_masked_registry_boundary(self, style):
+        import pandas as pd
+
+        from traderharness.core.entity_masking import EntityMasker
+
+        ctx = _make_ctx()
+        ctx.entity_masker = EntityMasker(["688041", "688981"], style=style, seed=7)
+        ctx.preloaded_daily = {"688041": pd.DataFrame(), "688981": pd.DataFrame()}
+        reg = ToolRegistry()
+        reg.register(ToolDefinition(name="echo", description="", parameters={}, handler=_dummy_handler))
+        for code in ("688041.SH", ctx.entity_masker.mask_code("688041")):
+            ctx.security_resolution_policy = "exact_v1"
+            legacy = await reg.execute("echo", {"stock_code": code}, ctx)
+            ctx.security_resolution_policy = "unmasked_exchange_suffix_v2"
+            assert await reg.execute("echo", {"stock_code": code}, ctx) == legacy

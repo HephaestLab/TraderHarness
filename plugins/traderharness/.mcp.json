@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "traderharness": {
+      "command": "python",
+      "args": ["./scripts/launch_mcp.py"],
+      "cwd": ".",
+      "env_vars": ["TRADERHARNESS_HOME", "TRADERHARNESS_WEB_URL", "PYTHONPATH", "PATH", "USERPROFILE", "HOME"],
+      "startup_timeout_sec": 30,
+      "tool_timeout_sec": 3600
+    }
+  }
+}

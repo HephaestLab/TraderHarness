@@ -1,0 +1,7 @@
+interface:
+  display_name: "TraderHarness"
+  short_description: "Design, run, audit, and improve trading Agents with Codex"
+  brand_color: "#D3FF4A"
+  default_prompt: "Use $traderharness to create or run a masked trading Agent experiment and explain the evidence."
+policy:
+  allow_implicit_invocation: true

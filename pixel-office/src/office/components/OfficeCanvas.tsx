@@ -8,6 +8,7 @@ interface Props {
   furnitureImages: Map<string, HTMLImageElement>;
   characterSheet: HTMLImageElement | null;
   showGrid: boolean;
+  motion?: boolean;
   onTileClick?: (col: number, row: number) => void;
 }
 
@@ -16,6 +17,7 @@ export function OfficeCanvas({
   furnitureImages,
   characterSheet,
   showGrid,
+  motion = true,
   onTileClick,
 }: Props) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -24,8 +26,6 @@ export function OfficeCanvas({
 
   const isPanning = useRef(false);
   const lastMouse = useRef({ x: 0, y: 0 });
-
-  const isEmbed = new URLSearchParams(window.location.search).has("embed");
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -39,16 +39,19 @@ export function OfficeCanvas({
         const s = stateRef.current;
         const zoomX = (parent.clientWidth - 24) / (s.cols * 16);
         const zoomY = (parent.clientHeight - 24) / (s.rows * 16);
-        const fittedZoom = Math.max(1, Math.floor(Math.min(zoomX, zoomY) * 10) / 10);
-        s.zoom = isEmbed ? fittedZoom : Math.min(s.zoom, fittedZoom);
+        const fittedZoom = Math.max(.25, Math.min(zoomX, zoomY));
+        s.zoom = fittedZoom;
+        s.panX = 0; s.panY = 0;
       }
     };
     resizeCanvas();
     window.addEventListener("resize", resizeCanvas);
+    const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(resizeCanvas) : null;
+    if (canvas.parentElement) observer?.observe(canvas.parentElement);
 
     const stopLoop = startGameLoop(canvas, {
       update: (dt) => {
-        update(stateRef.current, dt);
+        if (motion) update(stateRef.current, dt);
       },
       render: (ctx) => {
         const s = stateRef.current;
@@ -76,10 +79,12 @@ export function OfficeCanvas({
     return () => {
       stopLoop();
       window.removeEventListener("resize", resizeCanvas);
+      observer?.disconnect();
     };
-  }, [furnitureImages, characterSheet, showGrid]);
+  }, [furnitureImages, characterSheet, showGrid, motion]);
 
   const handleWheel = useCallback((e: React.WheelEvent) => {
+    if (!e.altKey) return;
     e.preventDefault();
     const delta = e.deltaY > 0 ? -0.5 : 0.5;
     stateRef.current.zoom = Math.max(1, Math.min(8, stateRef.current.zoom + delta));

@@ -20,7 +20,7 @@ import {
   Zap,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useSearchParams } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { api, paperEventSocketUrl } from "../api";
 import { EquityChart } from "../components/EquityChart";
 import { ErrorNotice, Metric, PageHeader } from "../components/Metric";
@@ -97,7 +97,7 @@ function eventTitle(event: LiveEvent) {
   if (event.type === "paper_quote") return "分钟行情完成同步";
   if (event.type === "paper_market_pulse") return "市场异动雷达刷新";
   if (event.type === "paper_news") return "重要快讯进入播报台";
-  if (event.type === "paper_clock") return `市场时钟 · ${paperPhaseLabel(String(event.data.phase ?? ""))}`;
+  if (event.type === "paper_clock") return String(event.data.message || `市场时钟 · ${paperPhaseLabel(String(event.data.phase ?? ""))}`);
   if (event.type === "llm_response") return "模型完成一轮判断";
   if (event.type === "committee_memo") return "研究团队提交备忘录";
   if (event.type === "paper_snapshot") return "账户快照更新";
@@ -108,7 +108,7 @@ function eventTitle(event: LiveEvent) {
 function traceCategory(event: LiveEvent): Exclude<TraceFilter, "all"> | "system" {
   if (["llm_response", "committee_memo"].includes(event.type)) return "decision";
   if (event.type === "tool_call") return "tools";
-  if (["order_placed", "order_filled", "conditional_order_event"].includes(event.type)) return "orders";
+  if (["order_placed", "order_filled", "conditional_order", "conditional_order_event"].includes(event.type)) return "orders";
   return "system";
 }
 
@@ -136,7 +136,7 @@ function TraceEventCard({ event, states }: { event: LiveEvent; states: PaperAgen
           {event.data.result_preview != null ? <StructuredPayload value={event.data.result_preview} title="工具返回" /> : null}
         </div>
       ) : null}
-      {event.type === "order_placed" ? <StructuredPayload value={event.data} title="订单详情" /> : null}
+      {category === "orders" ? <StructuredPayload value={event.data} title="订单详情" /> : null}
       {event.type === "paper_quote" ? (
         <div className="trace-facts">
           <span>源 <b>{String(event.data.source ?? "—")}</b></span>
@@ -166,10 +166,16 @@ export function PaperTrading() {
   const [traceFilter, setTraceFilter] = useState<TraceFilter>("all");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [syncError, setSyncError] = useState("");
+  const [stoppingId, setStoppingId] = useState("");
   const [socketState, setSocketState] = useState("offline");
   const seen = useRef(new Set<number>());
   const formSyncedSession = useRef("");
   const sessionId = params.get("session") ?? localStorage.getItem("traderharness.activePaper") ?? "";
+  const requestScope = useRef({ id: sessionId, generation: 0, requested: 0, applied: 0 });
+  if (requestScope.current.id !== sessionId) {
+    requestScope.current = { id: sessionId, generation: requestScope.current.generation + 1, requested: 0, applied: 0 };
+  }
 
   const refreshSessions = useCallback(async () => {
     const list = await api.paperSessions();
@@ -178,8 +184,14 @@ export function PaperTrading() {
   }, []);
 
   const refreshSession = useCallback(async (id: string) => {
+    const scope = requestScope.current;
+    const sequence = ++scope.requested;
     const current = await api.paperSession(id);
-    setSession(current);
+    if (requestScope.current === scope && scope.id === id && sequence >= scope.applied) {
+      scope.applied = sequence;
+      setSession(current);
+      setSyncError("");
+    }
     return current;
   }, []);
 
@@ -201,6 +213,9 @@ export function PaperTrading() {
       return;
     }
     localStorage.setItem("traderharness.activePaper", sessionId);
+    setSession(null);
+    setSyncError("");
+    setError("");
     seen.current = new Set();
     setEvents([]);
     let socket: WebSocket | null = null;
@@ -209,17 +224,21 @@ export function PaperTrading() {
     let stopped = false;
     let finished = false;
     let retry = 0;
+    let pollFailures = 0;
 
     const poll = async () => {
       try {
         const current = await refreshSession(sessionId);
-        if (!TERMINAL.has(current.status) && !stopped) pollTimer = window.setTimeout(poll, 2000);
-        else {
+        pollFailures = 0;
+        if (TERMINAL.has(current.status) && !stopped) {
           finished = true;
           refreshSessions().catch(() => undefined);
         }
       } catch (reason) {
-        setError((reason as Error).message);
+        pollFailures += 1;
+        if (!stopped) setSyncError((reason as Error).message);
+      } finally {
+        if (!stopped && !finished) pollTimer = window.setTimeout(poll, Math.min(2000 * 2 ** Math.max(0, pollFailures - 1), 15000));
       }
     };
     const connect = () => {
@@ -227,17 +246,22 @@ export function PaperTrading() {
       setSocketState("connecting");
       socket = new WebSocket(paperEventSocketUrl(sessionId));
       socket.onopen = () => {
+        if (stopped) return;
         retry = 0;
         setSocketState("live");
       };
       socket.onmessage = (message) => {
-        const event = JSON.parse(message.data) as LiveEvent;
+        if (stopped) return;
+        let event: LiveEvent;
+        try { event = JSON.parse(message.data) as LiveEvent; } catch { return; }
+        if (!Number.isInteger(event.sequence) || !event.data || !event.type) return;
         if (seen.current.has(event.sequence)) return;
         seen.current.add(event.sequence);
         setEvents((current) => [...current, event].slice(-800));
-        if (["paper_snapshot", "paper_quote", "order_placed", "run_end", "error"].includes(event.type)) refreshSession(sessionId).catch((reason: Error) => setError(reason.message));
+        if (["paper_snapshot", "order_placed", "run_end", "error"].includes(event.type)) refreshSession(sessionId).catch((reason: Error) => { if (!stopped) setSyncError(reason.message); });
       };
       socket.onclose = () => {
+        if (stopped) return;
         setSocketState("offline");
         if (!stopped && !finished) reconnectTimer = window.setTimeout(connect, Math.min(1000 * 2 ** retry++, 8000));
       };
@@ -251,6 +275,24 @@ export function PaperTrading() {
       if (pollTimer) window.clearTimeout(pollTimer);
     };
   }, [refreshSession, refreshSessions, sessionId]);
+
+  async function stopPaper() {
+    if (!session || session.id !== sessionId || stoppingId === session.id) return;
+    const id = session.id;
+    const scope = requestScope.current;
+    setStoppingId(id);
+    setError("");
+    try {
+      await api.cancelPaper(id);
+      if (requestScope.current === scope) {
+        setSession((current) => current?.id === id ? { ...current, status: "cancelling" } : current);
+      }
+    } catch (reason) {
+      if (requestScope.current === scope) setError((reason as Error).message);
+    } finally {
+      setStoppingId((current) => current === id ? "" : current);
+    }
+  }
 
   useEffect(() => {
     if (!session || formSyncedSession.current === session.id) return;
@@ -330,14 +372,16 @@ export function PaperTrading() {
     <section className="paper-page arena-page">
       <PageHeader
         eyebrow="Paper Trading Arena"
-        title="多 Agent 每日模拟盘"
-        description="同场、同日、同规则对比；重要分钟行情与快讯实时播报，每一次思考、代码和下单都可追溯。"
-        actions={session && !TERMINAL.has(session.status) ? <button className="button danger" onClick={() => api.cancelPaper(session.id)}><Ban size={15} /> 安全停止</button> : undefined}
+        title="单日模拟"
+        description="在一个交易日内观察多个策略，每次使用独立资金。"
+        actions={session?.id === sessionId && !TERMINAL.has(session.status) ? <button className="button danger" disabled={stoppingId === session.id || session.status === "cancelling"} onClick={stopPaper}><Ban size={15} /> {stoppingId === session.id ? "正在请求停止…" : session.status === "cancelling" ? "等待安全停止…" : "安全停止"}</button> : undefined}
       />
+      <div className="account-context"><Link to="/paper/accounts">查看连续模拟账户</Link><span>当前为单日实验，每次创建独立资金。</span></div>
       {error ? <ErrorNotice message={error} /> : null}
+      {syncError ? <ErrorNotice message={syncError} /> : null}
       {session?.status === "failed" && session.error ? <ErrorNotice message={session.error} /> : null}
 
-      <div className="arena-launch panel">
+      <details className="progressive-panel daily-setup" open={!session}><summary>新建单日模拟<span>选择策略、交易日和资金</span></summary><div className="arena-launch panel">
         <div className="arena-picker">
           <div className="arena-section-label"><Users size={15} /> 选择参赛 Agent <span>{selectedAgentIds.length}/4</span></div>
           <div className="arena-agent-options">
@@ -353,7 +397,7 @@ export function PaperTrading() {
           <label><span>每个账户初始资金</span><input type="number" min={10000} step={10000} value={initialCash} onChange={(event) => setInitialCash(Number(event.target.value))} /></label>
           <button className="button primary arena-start" disabled={busy || !selectedAgentIds.length} onClick={startPaper}><Play size={15} /> {busy ? "正在创建…" : `启动 ${selectedAgentIds.length} 个 Agent`}</button>
         </div>
-      </div>
+      </div></details>
 
       {sessions.length ? (
         <div className="paper-session-strip">
@@ -362,15 +406,15 @@ export function PaperTrading() {
             {!sessionId ? <option value="">选择会话</option> : null}
             {sessions.map((item) => <option key={item.id} value={item.id}>{item.session_date} · {(item.agents?.map((agent) => agent.agent_name).join(" vs ") || item.agent_name)} · {statusLabel(item.status)}</option>)}
           </select>
-          <span className={`socket-pill ${socketState}`}><i /> {socketState === "live" ? "事件流已连接" : socketState === "connecting" ? "连接中" : "离线回放"}</span>
+          <span className={`socket-pill ${syncError ? "offline" : socketState}`}><i /> {syncError ? "状态同步中断 · 正在重试" : session && TERMINAL.has(session.status) ? "历史记录" : socketState === "live" ? "事件流已连接" : socketState === "connecting" ? "连接中" : "事件流断开 · 自动重连"}</span>
         </div>
       ) : null}
 
-      <div className="paper-metric-grid arena-metrics">
+      <details className="daily-observation" open={!!session}><summary>运行数据与记录{!session && <span>启动后显示权益、成交与决策</span>}</summary><div className="paper-metric-grid arena-metrics">
         <Metric label="当前查看权益" value={`¥ ${money(account.equity)}`} note={`${focused?.agent_name ?? "等待开赛"} · 现金 ¥ ${money(account.cash)}`} />
         <Metric label="当前收益" value={`${account.return_pct >= 0 ? "+" : ""}${account.return_pct.toFixed(2)}%`} note={`${focused?.trades.length ?? 0} 笔成交`} tone={account.return_pct >= 0 ? "positive" : "warning"} />
         <Metric label="运行阶段" value={focused ? paperPhaseLabel(focused.phase) : "待命"} note={`${session?.clock_state ?? "尚未启动"} · ${agentStates.length || selectedAgentIds.length} Agent`} />
-        <Metric label="数据健康" value={focused?.quote_health?.granularity?.toUpperCase() ?? session?.quote_health?.granularity?.toUpperCase() ?? "—"} note={`限流 ${rateLimited} · 缺失 ${focused?.quote_health?.missing_codes?.length ?? 0}`} tone={rateLimited === 0 ? "positive" : "warning"} />
+        <Metric label="数据健康" value={focused?.quote_health?.granularity?.toUpperCase() ?? session?.quote_health?.granularity?.toUpperCase() ?? "—"} note={`限流 ${rateLimited} · 缺失 ${focused?.quote_health?.missing_codes?.length ?? 0}`} tone={rateLimited === 0 ? "success" : "warning"} />
       </div>
 
       <div className="arena-stage-grid">
@@ -427,7 +471,7 @@ export function PaperTrading() {
           {session ? <a href={`/api/paper/sessions/${session.id}/artifacts/trajectory.jsonl`} download>完整轨迹</a> : null}
           <button title="刷新" onClick={() => sessionId && refreshSession(sessionId)}><RefreshCw size={13} /></button>
         </footer>
-      </section>
+      </section></details>
     </section>
   );
 }

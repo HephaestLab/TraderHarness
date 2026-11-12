@@ -31,7 +31,11 @@ def calculate_metrics(
     equity_curve: list[tuple[date, Decimal]],
     initial_cash: Decimal,
     trades: list[dict],
+    *,
+    contract_version: int = 2,
 ) -> PerformanceMetrics:
+    if type(contract_version) is not int or contract_version not in {1, 2}:
+        raise ValueError("Unsupported performance metrics contract")
     if not equity_curve:
         return PerformanceMetrics(
             total_return_pct=0.0,
@@ -57,22 +61,33 @@ def calculate_metrics(
     total_return_pct = ((final - initial) / initial * 100) if initial else 0.0
 
     days_span = (equity_curve[-1][0] - equity_curve[0][0]).days
-    if days_span > 0:
+    if contract_version == 2:
+        # A settlement is a complete trading session, including the first one.
+        # Use 252 sessions/year consistently with the risk-adjusted ratios.
+        annual_return_pct = ((final / initial) ** (252 / trading_days) - 1) * 100 if initial > 0 else 0.0
+    elif days_span > 0:
         annual_return_pct = ((1 + (final - initial) / initial) ** (365 / days_span) - 1) * 100
     else:
         annual_return_pct = 0.0
 
     daily_returns = []
-    for i in range(1, len(values)):
-        if values[i - 1] != 0:
-            daily_returns.append((values[i] - values[i - 1]) / values[i - 1])
+    path = [initial, *values] if contract_version == 2 else values
+    for previous, current in zip(path, path[1:]):
+        if previous != 0:
+            daily_returns.append((current - previous) / previous)
 
     sharpe_ratio = _calc_sharpe(daily_returns, annual_return_pct)
     sortino_ratio = _calc_sortino(daily_returns, annual_return_pct)
-    max_drawdown_pct = _calc_max_drawdown(values) * 100
-    calmar_ratio = (
-        (annual_return_pct / 100) / (max_drawdown_pct / 100) if max_drawdown_pct > 0 else 0.0
-    )
+    if contract_version == 2:
+        daily_rf = (1 + RISK_FREE_RATE) ** (1 / 252) - 1
+        excess = [value - daily_rf for value in daily_returns]
+        mean = sum(excess) / len(excess) if excess else 0.0
+        variance = sum((value - mean) ** 2 for value in excess) / (len(excess) - 1) if len(excess) > 1 else 0.0
+        downside = sum(min(value, 0) ** 2 for value in excess) / len(excess) if excess else 0.0
+        sharpe_ratio = mean / math.sqrt(variance) * math.sqrt(252) if variance else 0.0
+        sortino_ratio = mean / math.sqrt(downside) * math.sqrt(252) if downside else 0.0
+    max_drawdown_pct = _calc_max_drawdown(path) * 100
+    calmar_ratio = (annual_return_pct / 100) / (max_drawdown_pct / 100) if max_drawdown_pct > 0 else 0.0
     max_consecutive_loss_days = _calc_max_consecutive_loss(daily_returns)
     win_rate, profit_loss_ratio, _ = _calc_trade_stats(trades)
     total_trades = len(trades)

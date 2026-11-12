@@ -11,8 +11,8 @@ This file is generated from the public README and documentation pages.
 # TraderHarness
 
 <p align="center">
-  <strong>A contamination-resistant backtesting environment for LLM trading agents — and a training-data synthesizer built on every run.</strong><br>
-  Real A-share data · strict point-in-time masking · fingerprinted replay → trajectory export
+  <strong>Turn a trading idea into a Codex agent. Test every decision against real market history.</strong><br>
+  Design an agent · run a masked backtest · review trades · replay the evidence
 </p>
 
 <p align="center">
@@ -24,18 +24,32 @@ This file is generated from the public README and documentation pages.
   · <a href="README.md">中文</a> · <a href="https://hephaestlab.github.io/TraderHarness/">Docs</a>
 </p>
 
-LLM agents are moving into real trading. Research, decision-making, and order placement are increasingly done
-end-to-end by a model, not by a hand-coded strategy.
+TraderHarness lets Codex turn a natural-language strategy into an agent, run it against real China A-share history, and review whether its trades followed the strategy. Codex makes decisions; TraderHarness controls visible information, portfolio state, matching, and replayable evidence.
 
-But "backtest the agent" still has no standardized rig. A general-purpose model may recognize the dates, the
-companies, or the very history it is being tested on — leakage that quietly invalidates the evaluation. Fill
-conventions are ad hoc, runs cannot be reproduced, and the conclusions are hard to trust.
+Point-in-time data, date and company masking, and deterministic replay help reduce evaluation contamination from future information and model memory. Recorded trajectories can also become training data.
 
-TraderHarness is that rig: a contamination-resistant execution environment for LLM trading agents — and, because
-every model call is recorded at full fidelity, a data synthesizer that turns those runs into trajectory training data.
+## Start here
 
-**Start with evidence:** [explore the zero-credential Masked vs Unmasked experiment](https://hephaestlab.github.io/TraderHarness/masking-ab-showcase/) · [run the no-key replay](#quick-start) · [compare its scope with TradingAgents,
-StockBench, and Qlib](docs/comparison.md) · [read the LLM-agent backtesting guide](https://hephaestlab.github.io/TraderHarness/guides/agent-stock-backtesting/) · [中文文档](https://hephaestlab.github.io/TraderHarness/zh/)
+| Your goal | Entry point | What you need |
+|---|---|---|
+| See a result first | [Explore the recorded masking experiment](https://hephaestlab.github.io/TraderHarness/masking-ab-showcase/) | Just a browser; no dataset download |
+| Design and run your own Codex agent | [Codex Skill setup guide](docs/en/codex-skill.md) | Repository or independent Skill bundle, Python 3.10–3.12, Codex; full data for backtests |
+| Use the CLI or a model API | [Quick start](#quick-start) | Python and full data; recorded replay needs no model key |
+
+Open this repository in Codex and send:
+
+```text
+Use $traderharness to check setup and data coverage, then run trend-breakout
+for 2022-03-14 with both masks enabled, using my current Codex model.
+Verify replay, open the result, explain each trade, and identify the next
+strategy improvement worth testing.
+```
+
+Codex integration currently requires a source install; the public PyPI 1.1.0 release does not include this workflow. The first full dataset download takes time. Codex decisions use your account allowance without a separate model-provider API key. The browser example is recorded; a new run may make different decisions.
+
+The workbench supports local Codex model and reasoning-effort selection for independent background backtests and paper accounts. Jobs can continue after the Codex window closes while the computer stays awake and connected. Settings includes Windows login startup and execution notices. See [models and background execution](docs/en/background-execution.md).
+
+The new workflow freezes strategy versions, runs [bounded baseline, candidate and held-out comparisons](docs/en/strategy-optimization.md), reviews every trade against actual evidence, and exports an offline share page. [Continuous paper accounts](docs/en/continuous-paper.md) retain cash, holdings and strategy memory across pauses and restarts; the guide states the remaining open-market and cross-day acceptance checks.
 
 <p align="center"><strong>▶ TraderHarness: A Day in the Life of a Trading Agent</strong></p>
 
@@ -46,7 +60,9 @@ https://github.com/user-attachments/assets/93be886b-525e-4aec-9ca6-69a1dd101904
 > If leakage control, execution fairness, or reproducible LLM evaluation matters to your work, consider starring the
 > repository. New public benchmarks, replay cassettes, and dataset updates will land here.
 
-## Field test: a 21-trading-day mini benchmark in a brutal drawdown
+## Historical benchmark record: 21 trading days
+
+The following retains the original statistics from an earlier release. It has not been revalidated against the current bar ordering, fee rules, and [metric definitions](docs/en/metrics.md), so it should not be compared directly with new runs. Replay reproducibility and financial or strategy correctness are separate checks.
 
 From 2026-06-20 to 2026-07-20 the A-share market sold off hard — the CSI 300 returned **-9.12%** over the window. We ran the same "trend swing" agent card (dual date + entity masking, seed 42, ¥1,000,000 initial cash) against four frontier models; each completed all 21 trading days independently, seeing only masked prices, announcements, and fundamentals:
 
@@ -69,9 +85,8 @@ environment is a live market or a broker. The first production dataset covers Ch
 full-market daily and 5-minute bars, announcements, policy news, fundamentals, valuation, dividends, and the
 CSI 300 benchmark.
 
-- **Contamination-resistant by construction.** Strict point-in-time masking at every data boundary, plus
-  deterministic calendar and company anonymization, so the agent cannot recognize the period or the stocks it
-  is being tested on.
+- **Reduced evaluation contamination.** Point-in-time masking at data boundaries and deterministic date/entity
+  aliases reduce explicit historical clues. News semantics can remain recognizable; complete anonymity is not guaranteed.
 - **Fair execution.** Progressive 5-minute visibility with minute-level matching; every fill goes through one
   path, `TradingBus.place_order()`, at unadjusted historical prices.
 - **Deterministic.** Zero data I/O after preload — the same visible data and action sequence always produce the
@@ -228,6 +243,12 @@ traderharness demo
 `traderharness demo` replays a real masked one-day run without an API key. It is a **streaming historical
 replay** of real local market data, progressively revealed phase by phase — not a live feed and not a synthetic
 substitute.
+
+Codex users can open this repository and ask: “Use `$traderharness` to design a trading Agent.” The repository-level
+Skill and local tool configuration cover setup, Agent Card creation, model-selectable subagent backtests, and deep
+strategy/return/drawdown review without another model API key or a separate plugin install. Install
+`.[codex,data,ui]`, then start a new Codex task; see the [Codex Skill guide](docs/en/codex-skill.md). TraderHarness still owns observations, tools, matching, portfolios,
+and replay.
 
 Launch the local research console:
 
@@ -455,8 +476,8 @@ Apache-2.0 © HephaestLab. See [`LICENSE`](LICENSE).
 # TraderHarness
 
 <p align="center">
-  <strong>面向 LLM 交易 Agent 的抗污染回测环境——同时也是一个构建在每次运行之上的训练数据合成器。</strong><br>
-  真实 A 股数据 · 严格时点掩码 · 指纹回放 → 轨迹导出
+  <strong>把交易想法交给 Codex，在真实历史行情里验证每一次决策。</strong><br>
+  创建交易 Agent · 遮罩回测 · 逐笔复盘 · 可审计回放
 </p>
 
 <p align="center">
@@ -468,13 +489,31 @@ Apache-2.0 © HephaestLab. See [`LICENSE`](LICENSE).
   Apache-2.0
 </p>
 
-LLM Agent 正在走进真实交易：研究、决策、下单，越来越多地由模型端到端完成，而不是人工编写的策略。
+TraderHarness 让 Codex 把自然语言策略变成交易 Agent，在真实 A 股历史环境里研究、下单，再解释每笔交易是否遵守策略、收益和回撤从哪里来。Codex 提供决策，TraderHarness 控制可见信息、账户和撮合，并保存可回放的证据。
 
-但"给 Agent 做回测"至今没有规范化的框架。通用模型可能认得被测的日期、公司，甚至那段历史走势本身——这种数据泄漏会悄悄让评测失效。成交口径五花八门，跑出来的结果无法复现，结论自然难以采信。
+它的研究基础是严格时点数据、日期与公司遮罩和确定性回放，用于降低未来信息和模型历史记忆带来的评测污染；运行轨迹也可导出为训练数据。
 
-TraderHarness 就是这套规范：一个抗污染的 LLM 交易 Agent 回测执行环境——同时，由于每次模型调用都被全保真记录，它也是一个把这些运行一键变成轨迹训练数据的数据合成器。
+## 从这里开始
 
-**先看证据：** [Agent 炒股如何回测？完整中文指南](https://hephaestlab.github.io/TraderHarness/zh/guides/agent-stock-backtesting/) · [零凭据体验 Masked vs Unmasked 实验](https://hephaestlab.github.io/TraderHarness/zh/masking-ab-showcase/) · [三步运行免 Key 回放](#快速开始) · [看它和 TradingAgents / StockBench / Qlib 的边界](docs/comparison.md) · [English documentation](https://hephaestlab.github.io/TraderHarness/)
+| 你想做什么 | 入口 | 需要准备什么 |
+|---|---|---|
+| 先看看成果 | [打开已录制的遮罩对照实验](https://hephaestlab.github.io/TraderHarness/zh/masking-ab-showcase/) | 浏览器即可，无需下载数据 |
+| 用自己的 Codex 设计并运行 Agent | [Codex Skill 上手指南](docs/codex-skill.md) | 仓库或独立 Skill 包、Python 3.10–3.12、Codex；回测需要完整数据 |
+| 用 CLI 或模型 API 做研究 | [快速开始](#快速开始) | Python、完整数据；录制回放无需模型 Key |
+
+在 Codex 中打开本仓库，直接发送：
+
+```text
+使用 $traderharness，检查环境和数据覆盖，用 trend-breakout 做
+2022-03-14 单日双重遮罩回测。沿用当前 Codex 模型，完成后验证 replay，
+打开结果，解释每笔交易，并指出下一步最值得验证的策略改进。
+```
+
+Codex 集成目前使用源码安装，详见指南；公开 PyPI 1.1.0 尚未包含这条工作流。首次完整数据下载需要时间。Codex 决策使用当前账户额度，无需另外配置模型 API Key；浏览器示例是已录制结果，新跑的决策和收益可能不同。
+
+工作台支持选择本机可用的 Codex 模型与推理强度，将回测和连续模拟账户交给独立后台执行。关闭 Codex 窗口后仍可继续，电脑需保持开机、联网；可在设置中管理 Windows 登录后自启和异常通知。[模型与后台说明](docs/background-execution.md)
+
+新增工作流：把规则保存为不可变策略版本，按预算执行[基线、改版与样本外比较](docs/strategy-optimization.md)，逐笔引用实际证据复盘，导出离线分享页。[连续模拟账户](docs/continuous-paper.md)保留资金、持仓和策略记忆，支持暂停与恢复；真实开市与跨交易日验收状态见说明。
 
 <p align="center"><strong>▶ TraderHarness：一个交易 Agent 的一天</strong></p>
 
@@ -490,7 +529,9 @@ https://github.com/user-attachments/assets/93be886b-525e-4aec-9ca6-69a1dd101904
 
 完整方法、A 股实例和可运行命令见[《Agent 炒股如何回测？AI / LLM 股票交易 Agent 回测指南》](docs/guides/agent-stock-backtesting.md)。
 
-## 魔鬼行情实测：21 个交易日小基准
+## 历史基准记录：21 个交易日
+
+以下保留旧版运行的原始统计，尚未按本轮更新后的行情排序、费用和[统计口径](docs/metrics.md)重新验收，不能直接与新版本实验比较。记录能重放与财务/策略判断正确是不同检查。
 
 2026 年 6 月 20 日 – 7 月 20 日，A 股经历一轮急速回撤，沪深 300 区间收益 **-9.12%**。我们在这个"魔鬼窗口"里用同一张「趋势波段」Agent 卡（日期与实体双重遮罩、种子 42、初始资金 100 万）实测了 4 个主流模型——每个模型独立跑完 21 个交易日，看不到真实日期与公司名，只能靠行情结构、公告和基本面做判断：
 
@@ -509,7 +550,7 @@ https://github.com/user-attachments/assets/93be886b-525e-4aec-9ca6-69a1dd101904
 
 TraderHarness 交给模型一个严格对齐历史时点的市场、一套研究工具和一个账户。模型可以自主检索、写分析代码、修正判断，并通过唯一受控入口下单——环境里没有实盘市场，也没有券商接口。首个生产数据集覆盖中国 A 股：五年全市场日线与 5 分钟线、公告、政策快讯、基本面、估值、分红以及沪深 300 基准。
 
-- **构造上抗污染。** 每个数据出口强制执行时点掩码，外加确定性的日期与公司匿名化——Agent 无法认出被测的时间段和股票。
+- **减少评测污染。** 数据出口执行时点掩码，并使用确定性的日期与公司匿名化，降低明确日期和实体带来的历史记忆线索；新闻语义仍可能可识别，不能保证完全匿名。
 - **公平成交。** 5 分钟行情渐进可见、分钟级撮合；每一笔成交都经过唯一路径 `TradingBus.place_order()`，按不复权的历史真实价格结算。
 - **确定性。** 预载完成后零数据 I/O——相同的可见数据与动作序列，必然得到相同的环境结果。
 
@@ -646,6 +687,8 @@ traderharness demo
 ```
 
 `traderharness demo` 使用真实市场数据回放一段已经遮罩的单日轨迹，不需要 API Key。这是对真实本机行情的**流式历史回放**，按阶段渐进披露——不是实时行情，也不会用模拟价格替代真实数据。
+
+如果已经在使用 Codex，打开本仓库后直接说“使用 `$traderharness` 帮我设计一个交易 Agent”即可。Skill 会完成环境检查、Agent Card 创建、独立执行者回测，以及收益、回撤和策略遵循度复盘。独立 Skill 包也可以安装到其他项目，无需插件或另一套模型 API Key。完整用法见 [Codex Skill 指南](docs/codex-skill.md)。行情、工具、撮合、组合和 replay 仍由 TraderHarness 控制。
 
 启动本地研究控制台：
 
@@ -922,6 +965,315 @@ traderharness compare `
 ```
 
 Add `--record-replay cassette.jsonl` to save a deterministic, leakage-auditable replay cassette.
+
+---
+
+<!-- source: docs/en/codex-skill.md -->
+
+---
+seo_title: Backtest Trading Strategies with Codex | TraderHarness Skill
+description: Turn a trading idea into a frozen strategy, run masked A-share backtests, review every trade, test improvements on held-out data, and connect a continuous paper account.
+lang: en
+schema_type: TechArticle
+---
+
+# Give Codex a trading idea—and inspect what it actually did
+
+TraderHarness connects strategy design, controlled historical execution, evidence review, and improvement experiments. Codex makes research and trading decisions. The environment owns market time, simulated funds, matching, and the audit trail. Use your existing Codex account without configuring a separate model API key.
+
+**The new workflow is currently available from this source workspace and local acceptance bundles.** Use a matching source checkout or the runtime wheel supplied with the Skill; do not assume a public package contains unpublished changes. Initial data preparation takes time; the [recorded demonstration](masking-ab-showcase.md) needs no data download or new model decisions.
+
+## Install one Skill folder
+
+Open this repository in Codex. Its `.agents/skills/traderharness` folder is the entry point. Send:
+
+```text
+Use $traderharness to check setup and data coverage. Backtest trend-breakout
+on 2022-03-14 with date and entity masking, inheriting my Codex model,
+with at most 150 decision calls. Verify replay, review each trade,
+and open the result page.
+```
+
+For a standalone bundle, place its `traderharness` folder inside your project's `.agents/skills/`, then reopen the project conversation. The bundled helper installs its matching wheel in a dedicated Python environment and works from other directories. Python 3.10–3.12 is required. Runtime installation, market data, and Codex usage are separate resources.
+
+For diagnostics, use the absolute installed Skill path in place of `SKILL`:
+
+```text
+python SKILL/scripts/runtime.py doctor
+python SKILL/scripts/runtime.py setup
+python SKILL/scripts/runtime.py start
+python SKILL/scripts/runtime.py data doctor --start 2022-03-14 --end 2022-03-14
+```
+
+The Skill does not require a plugin or MCP configuration. Existing plugin users can keep the [optional tool integration](codex-plugin.md).
+
+## Complete the research loop
+
+1. Describe a falsifiable rule, including entry evidence, sizing, invalidation, and when to remain in cash. Distinguish an entry-time cap from a continuously enforced cap, and strict breaks from inclusive triggers.
+2. Freeze a version. New versions retain their parent, hypothesis, and diff; editing later does not rewrite an experiment.
+3. Run through pre-market and four progressively revealed trading windows. Use bounded calls, visible state, and explicit pause/recovery behavior.
+4. Review every trade against the frozen rule and the text actually delivered to Codex. Separate missing evidence from a losing but compliant decision.
+5. [Test an improvement](strategy-optimization.md) against the baseline, freeze a candidate, and evaluate it on a held-out interval. Insufficient evidence blocks adoption.
+
+## Continue with simulated funds
+
+Ask Codex to create a continuous paper account for the frozen strategy, specify starting cash and a daily decision-call budget, and connect to execute it. Cash, holdings, T+1 constraints, memory, and protective orders persist across days. See [continuous paper accounts](continuous-paper.md) for scheduling and recovery limits.
+
+Choose [background execution](background-execution.md) to run through an independent worker after the desktop conversation closes. The machine must remain awake and connected. Manual conversation mode still needs its execution session. Real-time paper accounts use current unmasked identities and dates, with simulated funds; missed live trades are never backfilled.
+
+## Share an inspectable result
+
+The result page exports an offline HTML page, Markdown summary, source hashes, and ZIP. Provider keys, local dataset paths, and full private strategy text are excluded. Open it in a browser before publishing it yourself. A static entity scan, replay verification, and semantic strategy compliance are separate checks; none guarantees future performance.
+
+Masking also has limits. The current contract converts explicit dates and fiscal years to relative offsets and hides month-only prose whose year is unknown, while preserving quantities and strategy horizons. News semantics can still reveal recognizable context. A clean machine audit does not establish complete anonymity or the absence of model memory effects.
+
+---
+
+<!-- source: docs/en/background-execution.md -->
+
+---
+seo_title: Codex Background Backtests | Models, Paper Accounts and Recovery
+description: Choose an available Codex model for each trading strategy, run backtests and continuous simulated accounts in an independent process, and inspect budgets, recovery and notifications.
+lang: en
+schema_type: TechArticle
+---
+
+# Choose a model and keep the task running
+
+The workbench can start an independent background executor. Select the model and reasoning effort for each strategy; the choices are saved with the run. Available models come from the locally signed-in Codex account. An unavailable choice produces an error instead of silently falling back to another model.
+
+Changing a strategy preserves that row's model and reasoning effort. Changing a model preserves a supported effort, or requires a new choice when unsupported. The form shows the final selection before launch; the run page shows the host-confirmed effort separately. Older records without that receipt remain unconfirmed. Response speed or length does not prove an effort level. Use a new run for different settings instead of rewriting a started run.
+
+For continuous paper accounts, choose background Codex, set the daily call budget, create the account, then start it. Creation remains paused. Cash, holdings, protective orders and strategy memory remain attached to the same account. Existing manual conversation accounts keep their original mode.
+
+## What keeps running
+
+- Closing Codex or the browser leaves the independent background process running, while the computer stays awake, connected and signed in.
+- Pausing prevents later action submissions and preserves acknowledged state. It does not undo completed fills.
+- If the local engine exits, the supervisor restarts it and restores committed records. It reuses the workbench address when the port is available.
+- Sleep, shutdown or a lost connection stops local processing. Expired paper instructions are never resubmitted at a new price.
+- Optional Windows login startup begins after the current user signs in. It is not a system service that runs before login.
+
+Docker is optional. A separately hosted executor still needs Codex, valid authentication, market data and persistent state. The ordinary WebUI container alone does not configure a Codex decision worker. Keep the research UI on localhost.
+
+## Budgets and notices
+
+Failed model attempts count toward the budget. Backtests have a total run budget; paper accounts have a daily budget. Transient connection errors receive bounded retries. Exhausted budgets, unavailable models and failed audits pause execution with a durable notice. Resume does not silently increase a budget or change the selected model.
+
+Settings provides process controls, login startup and desktop-notification preferences. The notification center retains records even when operating-system settings suppress a popup. Model provenance records the requested model and the configuration returned by Codex app-server; this is not independent provider attestation. Completed backtests also receive a replay audit, which does not establish strategy efficacy.
+
+To use the Skill, ask Codex to run a frozen strategy with a specified model, effort, date range and call budget in the background. The installed Skill's `references/background-execution.md` describes the real operation names.
+
+---
+
+<!-- source: docs/en/strategy-optimization.md -->
+
+---
+seo_title: Automated Strategy Improvement with Codex and Held-out Backtests
+description: Freeze a baseline, register a bounded experiment, compare one strategy change, and evaluate a frozen candidate on held-out history with complete trade review.
+lang: en
+schema_type: TechArticle
+---
+
+# Define improvement before seeing the outcome
+
+A higher backtest return does not establish a better rule. TraderHarness records the periods, controls, budgets, and acceptance gates before an optimization experiment runs.
+
+Ask the [Codex Skill](codex-skill.md) to complete a baseline, review every trade, propose one evidence-backed change, compare a new immutable version under equal controls, and evaluate the frozen candidate on a held-out interval. Specify the budget; incomplete evidence must remain an explicit outcome.
+
+| Stage | Question | Saved evidence |
+|---|---|---|
+| Baseline | What did the original strategy actually do? | Frozen card, complete run, trade review |
+| Hypothesis | Which mechanism should change? | Parent version, rule diff, rationale |
+| Discovery comparison | Did behavior change as intended? | Equal cash, data, masks, seed, declared model |
+| Held-out validation | Does the change survive another interval? | Frozen candidate, fresh decision contexts, paired run |
+| Conclusion | Continue observation or reject? | Registered gates, deltas, coverage, limitations |
+
+Calls are reserved before execution. Retrying a launch finds the same run instead of consuming another slot. Opening validation freezes candidates and further discovery in that experiment. Previously used validation periods are marked exposed within the local workspace; this cannot attest to model knowledge outside that workspace.
+
+Conclusions are **do not adopt**, **insufficient evidence**, or **continue into paper validation**. Default gates require at least 20 validation trading days, five complete exits for each strategy, verified replay, and full compliant trade review. These are conservative research constraints, not statistical significance. A two-day workflow demonstration should retain an insufficient-evidence conclusion.
+
+The local `/experiments` page shows the registered plan, budgets, hypotheses, evidence, and conclusion. Codex supplies the research judgment; the environment supplies the recorded facts and enforces the workflow boundaries.
+
+---
+
+<!-- source: docs/en/metrics.md -->
+
+---
+seo_title: Reading Backtest Results — Returns, Drawdown, Fees and Evidence
+description: Understand TraderHarness initial-capital baselines, daily drawdown, CSI 300 comparisons, historical fees, sampled concentration and short-sample limits before interpreting a Codex strategy run.
+lang: en
+schema_type: TechArticle
+---
+
+# Reconcile the account before interpreting performance
+
+Every return should reconcile to cash, positions, fills and fees. New runs record `metrics_contract_version: 2`. Historical recordings retain their original contract; an upgrade does not silently rewrite old results. Check the metrics, tool and fee contracts before comparing strategies.
+
+## Equity and risk
+
+| Measure | Current definition | Interpretation |
+|---|---|---|
+| Total return | Final equity / initial capital − 1 | Equity is cash plus marked positions, after fees charged to the account |
+| Daily return | Daily closing equity / preceding equity point − 1 | The first point is initial capital, so the first session is included |
+| Maximum drawdown | Largest peak-to-trough decline along initial capital and daily closing equity | Daily sampling does not measure the worst intraday drawdown |
+| Consecutive loss days | Longest sequence of strictly negative daily returns | Includes the first session; a zero return breaks the sequence |
+| Annual return | (Final equity / initial capital) raised to 252 / sessions − 1 | 252 is an assumption; extrapolating short samples is unreliable |
+| Sharpe | Mean daily excess return / sample standard deviation × √252 | Uses a fixed 2.5% annual risk-free assumption converted to daily compound return |
+| Sortino | Mean daily excess return / downside deviation × √252 | Downside deviation is the square root of mean squared negative excess returns across all sessions |
+| Calmar | Annual return / maximum drawdown | A zero drawdown produces a software value of 0, not evidence of safety |
+
+Some underlying ratios return 0 when their sample or denominator is absent. No realized losses, no realized P&L or no variation requires an explicit “cannot infer” interpretation. The UI labels annual return and Sharpe as a short sample below 20 sessions. Twenty sessions is a display threshold, not statistical sufficiency.
+
+## Benchmark, concentration and trading
+
+The CSI 300 curve starts from the last available close before the run interval, including the first session's move on the same basis as strategy equity. If that base is absent, the benchmark is omitted. Relative performance is the difference between cumulative returns in percentage points. This price-index benchmark does not simulate strategy trading fees.
+
+Observed maximum single-position weight is the largest position market value / total equity in complete, reconcilable portfolio snapshots. The UI reports the number of snapshots. This does not capture every instant or establish a breach of an entry-sizing rule. Missing snapshots display as unrecorded. The legacy entry-size approximation is not actual portfolio concentration.
+
+Annualized two-sided turnover = total buy and sell notional / initial capital / sessions × 252, expressed as a multiple, not a percentage. Win rate counts sell records with realized P&L; partial exits can count separately. The optimization gate for complete exits is assessed separately and cannot be replaced with a fill count.
+
+A sell fill's `pnl` deducts its exit fees but does not allocate entry commission. The per-security realized P&L additionally deducts proportional entry commission, so these values can differ. Account equity already includes all fees actually paid. Reconcile complete cash flows before combining realized P&L, open positions and fees to avoid double deductions. Fill-based win rate is not a round-trip win rate net of both entry and exit costs.
+
+## Fees and protective exits
+
+Tool contract v8 applies dated sell-side stamp tax to the supported modern historical dataset: 0.1% before 2023-08-28 and 0.05% from that date. The effective date follows the [Ministry of Finance and State Taxation Administration announcement](https://www.mof.gov.cn/jrttts/202308/t20230828_3904235.htm). The commission assumption is 0.025% on each side with a CNY 5 minimum per fill, rounded to cents. It is a simulation assumption, not a broker quote. The model does not fully represent transfer fees, market impact or queue costs.
+
+Older tool contracts retain their fixed tax rate for replay compatibility. Inspect `fee_model` in the result. Do not attribute a difference between fee contracts to a strategy change.
+
+Protective conditions are frozen at entry. A strict threshold below 7.74 does not trigger at equality, and T+1 or unavailable execution can delay an exit. The review presents the original registration, actual trigger events and fill separately, without attaching an automated exit to a later unrelated model reply.
+
+## Ask Codex to review the evidence
+
+> Reconcile daily cash plus every held position. Check the latest visible quotes, fees, initial-capital drawdown and benchmark base. Review each fill against its rules, counter-evidence, original protection and actual trigger. Distinguish full records from content actually shown to the agent. Audit and replay before interpreting the optimization result.
+
+Audit checks recorded boundaries; replay checks consistency of recorded actions. Neither replaces strategy review or establishes future returns. Preserve held-out intervals and complete-exit gates in a [strategy optimization experiment](strategy-optimization.md). A two-day workflow demonstration can properly end with insufficient evidence.
+
+---
+
+<!-- source: docs/en/continuous-paper.md -->
+
+---
+seo_title: Continuous Paper Accounts for Codex | Persistence and Recovery
+description: Keep simulated cash, positions, T+1 constraints, strategy memory, and protective orders across trading days with durable receipts and bounded Codex decisions.
+lang: en
+schema_type: TechArticle
+---
+
+# Keep the strategy in the same simulated account
+
+A continuous paper account retains cash, holdings, T+1 constraints, strategy memory, frozen exit plans, and conditional orders across days. Restarting does not grant fresh starting cash. It does not connect to a real broker.
+
+Create an account in the local workbench with a frozen strategy, cash, and decision source. Background Codex lets you choose an available model and reasoning effort without another API key. Manual conversation mode requires an active [Skill](codex-skill.md) execution session. New accounts start paused.
+
+| Situation | Behavior |
+|---|---|
+| Market closed | Wait for the next exchange day while keeping state |
+| User pause | Preserve acknowledged state; stop trading and conditional execution |
+| Service restart | Retain running intent; paused accounts remain paused |
+| Lost instruction response | Retrieve the committed receipt without another fill |
+| Replaced execution context | Read the account and current phase before deciding again |
+| Incomplete or stale quote | Reject it for execution; held-position quote failures surface recovery needs |
+| Missed Codex window | Record a coverage gap; reject late instructions |
+| Missing agent summary | Label an environment settlement record explicitly |
+
+Background execution continues after the Codex window closes, while the computer remains awake and connected. Manual mode needs its execution conversation. Neither mode backfills missed live trades. Daily decision budgets survive restarts. See [background execution](background-execution.md) for startup, process controls and notifications.
+
+Protective prices and quantities follow recorded corporate-action adjustments, with before/after history. Pending entries after an ex-date require renewed confirmation. Visible complete quotes and trading windows govern simulated fills; real queues, broker latency, and market impact are not certified by paper execution.
+
+**Acceptance status:** Browser creation/wait/pause/restart checks and persistence, T+1, order, timeout, and failed-write tests are complete. Actual open-market and cross-trading-day acceptance remains in progress. Weekend setup and offline tests do not substitute for those checks.
+
+Legacy single-day comparisons remain separate from persistent account funds and memory.
+
+---
+
+<!-- source: docs/en/codex-plugin.md -->
+
+---
+title: TraderHarness Codex Skill — design, backtest, and improve trading Agents
+description: Use the repository Skill to create trading Agents, run model-selectable auditable backtests, and analyze strategy compliance, return, drawdown, and optimization space.
+lang: en
+---
+
+# TraderHarness Codex Skill
+
+Start by [viewing a recorded result](masking-ab-showcase.md) if you only want to explore. It needs no installation or dataset. Designing an Agent Card also does not require market data.
+
+The Codex workflow currently requires a source checkout; public PyPI 1.1.0 does not include it. Create a Python 3.10–3.12 virtual environment in the repository, install `.[codex,data,ui]` with that environment's Python, then run `python scripts/codex_doctor.py` (or add `--json`). On Windows use `.venv\Scripts\python.exe`; on macOS/Linux use `.venv/bin/python`.
+
+The diagnostic checks local dependencies and Skill links, not the Codex connection or historical coverage. Open and trust the repository in Codex, start a new task, and verify `inspect_runtime` is callable. See the [official configuration guide](https://learn.chatgpt.com/docs/config-file/config-basic).
+
+Before a backtest, download the full dataset if missing and run `traderharness data doctor --start 2022-03-14 --end 2022-03-14`. The first download takes time. Codex decisions use your account allowance even though no separate model-provider API key is required.
+
+For your first run, ask Codex to use `$traderharness` with `trend-breakout` for 2022-03-14, both masks enabled, and the current model. Ask it to verify replay, open the result, and explain each trade. Extend the interval after completing this first experiment.
+
+The repository-level `$traderharness` Skill uses the active Codex session as the trading Agent's decision backend, so users do not need a separate model API key. It can turn a strategy discussion into a validated Agent Card, delegate the main backtest loop to a Codex subagent running the selected model, and then analyze strategy compliance, return, drawdown, and optimization space from traceable evidence. Codex performs research and chooses the next action; TraderHarness remains authoritative for historical time, point-in-time observations, tool permissions, portfolios, matching, masking, and artifacts.
+
+## Install
+
+From the TraderHarness repository root:
+
+```bash
+python -m pip install -e ".[codex,data,ui]"
+traderharness data download --full
+```
+
+Open the repository in Codex and start a new task. Codex discovers `.agents/skills/traderharness/`, while `.codex/config.toml` starts the local TraderHarness tools automatically; no plugin installation is required. The launcher prefers the repository `.venv` and otherwise uses the active Python environment. Start a new task after changing dependencies or the Codex project configuration.
+
+The package in `plugins/traderharness/` remains available for cross-repository distribution. It uses the same backend and execution contract rather than maintaining a second implementation.
+
+## Use
+
+Ask Codex, for example:
+
+> Use `$traderharness` to turn my volume-breakout idea with a structural stop into a testable trading Agent and install its Agent Card.
+
+> Use `$traderharness` to run the Agent from 2024-03-04 through 2024-03-08 with date and entity masking. Give the execution subagent model `gpt-5.6-terra` with `high` reasoning, use no external model API, and verify the no-model replay.
+
+> Use `$traderharness` to review this result deeply: verify every order against the Agent Card, explain return and maximum-drawdown drivers, then propose prioritized out-of-sample optimization experiments.
+
+The Skill performs only the stages needed: runtime checks, strategy formalization, Agent Card creation, workbench startup, session creation, subagent execution, checkpoints, audit, and result delivery. For long ranges, it hands execution to a clean context every five trading days while TraderHarness retains authoritative state. If no model is selected, the execution subagent inherits the current Codex task's model and reasoning effort.
+
+Codex can stage a new card in `.codex-work/agent-cards/` and then validate and install it:
+
+```bash
+traderharness agent create .codex-work/agent-cards/my-agent.json
+```
+
+A saved result can be converted into a bounded evidence pack for independent strategy-compliance and performance-attribution reviewers:
+
+```bash
+traderharness review result.json --output .codex-work/reviews/result.review.json
+```
+
+New result artifacts snapshot the exact Agent Card and the orchestrator-declared Codex model/reasoning settings. Those model fields support experiment tracking; TraderHarness does not independently attest them from the Codex host. Reviews cite visible decision summaries, tool calls, fills, and equity paths; they do not claim access to hidden chain-of-thought or use post-decision bars as evidence available at the time.
+
+## Guarantees
+
+- Every frozen decision turn has a single-use `phase_token`; stale observations cannot submit actions.
+- All 30 Agent tools inherit their native v5 input schema, documentation, example, and repair contract.
+- Write actions are idempotent through `request_id`.
+- Native `AgentLoop` and `ToolRegistry` execute every action, and orders still enter only through `TradingBus.place_order()`.
+- `actions.jsonl` captures the external action chain; a Replay Bundle captures masked request/response fingerprints.
+- `audit_run(verify_replay=true)` performs a no-Codex, no-model-network replay and compares fills, equity, metrics, and behavior.
+
+## Codex workbench
+
+The current release uses a compact conversation control card plus the complete Web App:
+
+- `ui://traderharness/workbench-v2.html` shows readiness, current run/phase, key metrics, and the primary link into the full workbench.
+- `render_traderharness_workspace` starts a localhost WebUI inside the MCP process on demand, so Codex runs, live progress, and Results share the same session authority.
+- Dashboard, Agents, Live, Results, Compare, Paper, and Settings reuse the existing React application instead of a reduced embedded copy.
+- The page registers four WebMCP tools: `lookup_traderharness_context`, `list_traderharness_visible_context`, `navigate_traderharness`, and `focus_traderharness_item`. Codex can inspect the active route/result/Agent/tab plus bounded evidence, stable identifiers, and viewport rectangles for visible trades, securities, decisions, tool calls, and other auditable objects.
+- The control card can still use fullscreen or picture-in-picture where supported; the complete research experience opens in Codex's built-in browser.
+
+On Results, use Codex Browser's native Annotation mode for every visual question: click any element or drag over any page area, then ask from Codex's native floating comment composer. TraderHarness no longer renders its own selection dock or captures chart dragging. It supplies only a bounded, invisible semantic layer and never injects an unbounded trajectory or canonical data.
+
+Native Annotation is the authoritative visual selection. The current public page API does not expose native annotation events or coordinates directly to site JavaScript, so `list_traderharness_visible_context` returns the visible structured objects and their rectangles for Codex to correlate by annotation area, label, text, and identifiers. WebMCP injection remains host-, model-, and version-dependent; without it, native Annotation and browser page inspection still work, Results remains complete, and no second page-owned composer appears.
+
+The full workflow remains usable through text tools on hosts without MCP Apps UI or WebMCP, and `open_result` retains the localhost deep link. The current release supports local stdio, the control card, full built-in-browser workbench, WebMCP page context, historical backtests, sequential single/multi-Agent runs, checkpoints within one MCP process, and deterministic replay. It does not connect to a broker, place real orders, or provide investment advice. Codex-driven paper trading and environment recovery after an MCP process crash remain later extensions. Codex does not currently expose a public plugin API for a permanent native sidebar; a sidebar shell can be added later without changing the backtest protocol.
+
+See the [development design](design/traderharness-codex-plugin.md) for architecture and trade-offs.
 
 ---
 
@@ -1809,6 +2161,413 @@ traderharness compare `
 ![多 Agent 对比工作台](assets/compare-workbench.png)
 
 *对比工作台：同一市场时钟下多个 Agent 的权益曲线、风险与行为指标横向排名。*
+
+---
+
+<!-- source: docs/codex-skill.md -->
+
+---
+seo_title: 用 Codex 验证交易策略：TraderHarness Skill 安装与完整流程
+description: 用自然语言创建冻结策略，在真实 A 股历史数据上回测、逐笔复盘、比较改进版本，并连接连续模拟账户；无需另外配置模型 API Key。
+lang: zh-CN
+schema_type: TechArticle
+---
+
+# 把交易想法交给 Codex，再检查它到底做了什么
+
+TraderHarness Skill 把策略设计、受控回测、证据复盘和改进实验连接起来。Codex 决定怎么研究和交易，环境负责市场时钟、模拟资金、撮合和运行记录。你可以用已有的 Codex 账户，不需要再申请一个模型 API Key。
+
+**当前新增流程处于源码与本地验收包阶段。** 请使用匹配的工作区或随 Skill 提供的运行 wheel，不要假定公开包已包含未发布的改动。完整数据的首次准备需要时间；先看[已录制结果](masking-ab-showcase.md)不需要下载行情，也不会产生新的模型决策。
+
+## 安装：一个 Skill 文件夹就够
+
+在 Codex 中打开 TraderHarness 仓库，项目自带的 `.agents/skills/traderharness` 就是入口。发送下面这段话，Codex 会先检查依赖和指定区间的数据覆盖：
+
+```text
+使用 $traderharness，检查本地环境和数据覆盖。
+用 trend-breakout 做 2022-03-14 的历史回测，开启日期和实体遮罩，
+沿用当前 Codex 模型，最多 150 次决策调用。
+完成后验证 replay、逐笔复盘，并打开结果页。
+```
+
+如果使用独立 Skill 包，把其中的 `traderharness` 文件夹放进你当前项目的 `.agents/skills/`，重新打开项目会话后调用。包中的辅助入口会创建专用 Python 环境，并从随包 wheel 安装运行程序；不依赖你当前终端所在目录。需要 Python 3.10–3.12。安装包、回测数据和 Codex 使用额度是三个独立的准备项。
+
+开发者可以用下面的入口定位具体问题。`SKILL` 表示安装后的 Skill 文件夹：
+
+```text
+python SKILL/scripts/runtime.py doctor
+python SKILL/scripts/runtime.py setup
+python SKILL/scripts/runtime.py start
+python SKILL/scripts/runtime.py data doctor --start 2022-03-14 --end 2022-03-14
+```
+
+独立 Skill 不需要安装插件或配置 MCP。已有插件用户仍可使用对应工具，见[可选插件说明](codex-plugin.md)。
+
+## 管理本机数据与补齐缺口
+
+工作台的“数据管理”列出实际文件的数据量、日期范围和来源。勾选类型、指定日期，先检查区间，再启动补齐任务；可以查看进度、请求停止或只重试未完成的数据。回测预检保留为独立页签，检查失败时可以直接选择缺失类型进入补齐。
+
+“补齐到今日”逐类计算续拉区间，并把检测到的历史缺口、无效日线和缺失分钟交易日列成月份修复计划。未勾选时默认全部可按区间拉取的研究资料，勾选后只处理所选类型。行情更新到最近已收盘交易日，新闻和披露资料拉取至今日；上游可能延迟发布。没有记录的类型或所选证券先建立近一年资料。日线和分钟长任务分月保存，可停止后续传。也可以直接告诉 Skill：“将本机日线和基准补齐到今日，完成后报告剩余缺口。”
+
+“财报摘要·批量”通过公告、修订和索引日期一次查询全市场或指定证券，单独保存归母净利润、营业总收入、基本每股收益等字段。它不会替换原财务报表，也不冒充被上游覆盖的历史修订版本；原财报的逐证券精补仍可单独选择。
+
+模拟盘即时采集服务于关注证券的当前决策，不会自动补齐全市场历史资料。历史数据保存在本地 Parquet 文件中，由内嵌 DuckDB 查询，无需另外启动数据库服务。
+
+补数任务按供应商并行推进，最多同时处理 4 个供应商通道；同一供应商共用通道并保留原有限速。分钟数据等待日线写入和核验，备用 BaoStock 请求也遵守共享通道。页面按数据类型显示进度、等待原因和耗时，写入过程仍串行保护本地文件。旧任务需停止后重试才会采用新版调度，未落盘的采集批次可能重拉。
+
+```text
+使用 $traderharness，列出本机有哪些数据、日期覆盖到哪里。
+检查 2026-08-03 到 2026-09-11 的沪深 300 基准数据；
+只补齐这个区间的基准，完成后报告新增记录和剩余缺口。
+```
+
+日期仅作例子，请替换成需要的区间。数据任务使用现有行情来源，不调用决策模型；关闭页面后继续执行，关机中断后可以重试。日线和分钟先后补齐，财务及公告按披露记录核验；当前主营快照不能伪造成过去已经公开的资料。文件存在、拉取成功与策略所需数据完整是不同状态，开始回测前仍会再次预检。
+
+## 从策略假设到可复盘结果
+
+1. **说清规则。** 例如“完整日线放量突破此前 20 日最高价后买入；严格跌破冻结突破位退出；单只建仓不超过 20%；允许空仓”。Codex 会区分建仓上限与持续仓位上限、严格跌破与小于等于，生成可引用的规则。
+2. **冻结版本。** 新版本保留父版本、改动假设和差异。正在运行的实验使用冻结副本，不会被后来编辑覆盖。
+3. **运行并观察。** 回测分盘前、两个开盘子窗口和两个尾盘子窗口。每次下单都有阶段与证据；暂停、断线恢复和预算限制有明确状态。
+4. **按实际证据复盘。** 检查每笔成交、未成交的决定、保护条件、收益与回撤。复盘区分 Codex 实际看到的文本和环境保存的完整记录。
+5. **验证改进。** [自动优化](strategy-optimization.md)会先跑基线，再比较新版本，最后冻结候选做样本外验证。证据不足时不会建议采用。
+
+## 让同一个模拟账户继续运行
+
+```text
+使用 TraderHarness，为这个冻结策略创建一个连续模拟账户，
+初始资金 20 万元，每日最多 150 次 Codex 决策调用。
+连接账户执行，并报告超时窗口、行情异常和缺失的策略总结。
+```
+
+连续账户保留资金、持仓、T+1、策略记忆和保护条件，支持暂停与服务重启后的恢复。实时账户使用当前真实证券和时间，资金仍为模拟资金。[连续模拟账户说明](continuous-paper.md)解释运行时间、断线和恢复边界。
+
+## 分享一份别人能打开的结果
+
+结果页的“导出分享页”提供离线 HTML、Markdown 摘要、来源哈希和 ZIP。它不包含模型密钥、本机数据路径和完整私有策略文本。先在浏览器检查，再自行发布。分享摘要的静态扫描、确定性重放和策略合规是三种不同验证。
+
+## 常见问题
+
+**关闭 Codex 后还能运行吗？** 选择“后台 Codex”即可由独立执行器继续。工作台可为每个策略选择本机账户可用的模型和推理强度，包括有权限使用的 Sol、Astra。设置页可管理后台、Windows 登录后自启和通知。电脑仍需开机、联网；“当前 Codex 对话”模式仍依赖正在执行的对话。离线期间不补造成交。详见[后台执行说明](background-execution.md)。
+
+**遮罩能完全消除历史记忆吗？** 不能保证。当前合同把明确日期改为相对日、财政年份改为相对年；缺少年份的月份文本用占位符处理，同时保留金额和策略周期。新闻语义仍可能提供可识别线索。机器审计、确定性 replay 和逐笔策略复核分别回答不同问题，不能互相替代。
+
+**重放通过，是否说明策略有效？** 不说明。重放证明已记录的输入和动作能复现环境结果。策略规则是否得到执行、样本量是否充分、改动是否在独立区间有效，都需要另行检查。
+
+**出现旧运行环境提示怎么办？** 先保存旧任务的运行标识和进展。完成或安全停止旧服务后再升级；独立验收可以使用单独的 `TRADERHARNESS_HOME`。不要把旧合同的检查点悄悄作为新合同继续运行。
+
+---
+
+<!-- source: docs/background-execution.md -->
+
+---
+seo_title: Codex 后台回测与模拟账户：模型选择、自动启动和恢复
+description: 为交易策略选择 Sol、Astra 等本机可用的 Codex 模型，在独立后台执行回测与连续模拟账户，检查调用预算、暂停恢复和异常通知。
+lang: zh-CN
+schema_type: TechArticle
+---
+
+# 模型选择与后台执行
+
+工作台的“开始后台回测”会启动独立执行器。每个策略单独选择模型和推理强度，配置随本次运行保存；同一天的多个策略依次执行，账户相互隔离。模型列表来自本机已登录的 Codex，不能使用的模型会明确报错，不会悄悄换成另一个。
+
+更换策略会保留该行的模型与强度；更换模型时保留它支持的原强度，否则要求重新选择。启动按钮上方显示最终配置。运行页分别显示所选设置和 Codex 回执确认的强度；旧任务未保存强度回执时会注明未知。回复速度或长短不能证明档位。已开始的任务不改写模型或强度，需要不同配置时新建回测。
+
+模拟账户选择“后台 Codex”，设置每日预算并创建，随后点击“启动 / 恢复”。账户会持续保留现金、持仓、保护条件和策略记忆。创建本身不开始决策。原有“当前 Codex 对话”账户仍需对话执行；后台账户会明确显示后台状态及最近返回的模型配置。
+
+## 关闭窗口、重启和暂停
+
+- 关闭 Codex 或浏览器：独立后台仍可工作，前提是电脑开机、联网且 Codex 登录可用。
+- 暂停任务：停止后续动作，保留记录。已经确认的成交不会撤销；模型在暂停后返回的动作不会提交。
+- 本地回测服务异常退出：后台重启服务，从已保存记录恢复。优先复用原工作台地址；如果端口被其他程序占用，会选择新地址。
+- 电脑睡眠、关机或断网：本机无法执行。恢复实时账户时，只处理有效的新窗口，不会按照新价格补交旧订单。
+- “设置 → 登录 Windows 后自动启动”：当前用户登录后启动后台。它不是登录前运行的 Windows 系统服务；不会替你关闭睡眠或修改系统电源设置。
+
+后台不要求 Docker。需要放到持续开机的主机时，可以自行托管同一个执行器；Docker 容器也仍然需要有效的 Codex 可执行文件、登录状态、行情和持久存储。现有普通 WebUI 容器不应被视为已经配置好的 Codex 后台。界面保持 localhost，不直接暴露到公网。
+
+## 预算与异常
+
+一次模型请求算一次尝试，失败也计入预算。历史回测使用本次总预算；模拟账户使用每个交易日的预算。网络暂时中断会有限重试，模型不可用、预算耗尽或审计失败会暂停并保存通知。恢复按钮不会自动扩大预算或修改模型。历史回测预算耗尽时，需要在保留旧记录的前提下重新规划有明确预算的运行。
+
+“通知中心”保留任务完成和异常记录。“设置”可开关桌面通知、发送测试通知。Windows 的通知设置和勿扰模式可能影响弹出显示；提交给系统不代表用户一定看到了弹窗。
+
+模型证明来自本地 Codex app-server 返回的模型配置和保存的输入输出，不是独立的服务商证明。回测完成后还会进行不调用模型的重放审计；重放通过也不证明策略有效。
+
+## 从 Skill 使用
+
+让 Codex 使用 `$traderharness`，例如：
+
+```text
+用 Sol、轻量推理，为我的冻结策略运行一天双重遮罩回测，
+最多 30 次模型调用，交给后台执行。完成后打开结果并检查重放审计。
+```
+
+进阶操作见项目中 `.agents/skills/traderharness/references/background-execution.md`。
+
+---
+
+<!-- source: docs/strategy-optimization.md -->
+
+---
+seo_title: 用 Codex 自动优化交易策略：基线、版本对照与样本外验证
+description: TraderHarness 用冻结策略、有预算的对照实验、完整逐笔复盘和样本外验证组织自动策略迭代，避免把一次高收益误当作有效改进。
+lang: zh-CN
+schema_type: TechArticle
+---
+
+# 自动优化策略，先规定怎样才算改进
+
+一次回测收益更高，不足以证明新规则更好。TraderHarness 把自动迭代组织成一份持久化实验：先登记区间、控制变量、调用预算和采用门槛，再产生结果。
+
+在 Codex 中使用 [TraderHarness Skill](codex-skill.md)：
+
+```text
+优化我的冻结策略。先运行并完整复盘基线，基于证据提出一个改动假设，
+创建新版本，在相同资金、遮罩、种子和模型设置下做对照。
+请先给出发现区间、独立样本外区间和调用预算，再在预算内完成验证。
+样本太少、规则没执行或审计不通过时，明确给出证据不足。
+```
+
+## 实验会保留什么
+
+| 阶段 | 要解决的问题 | 保留的依据 |
+|---|---|---|
+| 基线 | 原策略实际上如何执行 | 冻结卡片、完整运行、逐笔复盘 |
+| 改动假设 | 哪个问题值得测试 | 父版本、规则差异、因果假设 |
+| 相同区间对照 | 行为是否按预期改变 | 相同资金、数据、遮罩、种子与模型声明 |
+| 样本外验证 | 改动能否经受另一段行情 | 冻结候选、独立决策上下文、配对运行 |
+| 结论 | 继续观察还是放弃 | 门槛、收益与回撤差异、覆盖率和限制 |
+
+运行开始前预留调用额度，断线后使用同一请求号继续，不会因为重试悄悄创建第二次实验。进入样本外验证后，该实验不能再增加候选或继续调参。本地已使用的验证区间会被标记为暴露；它不能证明模型在本地之外从未见过相关历史。
+
+## 三种结论
+
+- **不采用**：完整证据下，新版本未达到预设收益和回撤门槛。
+- **证据不足**：运行、重放、规则执行、数据控制或样本量不足，无法作出可靠采用判断。
+- **进入后续模拟观察**：达到预先登记的研究门槛，可用连续模拟账户继续观察。
+
+默认门槛要求至少 20 个样本外交易日、两个策略各至少 5 次完整退出、重放与审计通过，以及逐笔规则复核。这个门槛是保守的流程约束，不是统计显著性的证明。为演示流程而运行两天时，应保留“证据不足”的结论。
+
+优化页位于本地工作台 `/experiments`。它展示计划、预算、候选假设、运行证据和结论；策略选择与证据判断仍由 Codex 根据真实结果完成。
+
+---
+
+<!-- source: docs/metrics.md -->
+
+---
+seo_title: 如何读懂策略回测结果：收益、回撤、费用与证据
+description: TraderHarness 新统计口径的本金起点、日终回撤、沪深 300 基准、历史手续费、抽样仓位及短样本限制，帮助 Codex 用户核对策略结果。
+lang: zh-CN
+schema_type: TechArticle
+---
+
+# 先对账，再解释表现
+
+收益数字必须能还原到现金、持仓、成交和费用。新运行在结果中保存 `metrics_contract_version: 2`；历史录制按原合同回放，旧结果不会因升级而被静默改写。比较前先确认统计、工具及费用口径一致。
+
+## 净值与风险
+
+| 指标 | 当前定义 | 如何理解 |
+|---|---|---|
+| 累计收益 | 期末净值 / 初始资金 − 1 | 净值为现金加持仓市值，含已经计入账户的费用 |
+| 日收益 | 当日日终净值 / 前一基点净值 − 1 | 第一日以前的基点是初始资金，首日亏损不会遗漏 |
+| 最大回撤 | 从初始资金及日终净值路径的历史高点，到其后低点的最大跌幅 | 按日终采样，不能代表日内最坏回撤 |
+| 连续亏损天数 | 日收益严格小于零的最长连续段 | 首日亏损也计入；零收益会打断连续段 |
+| 年化收益 | (期末净值 / 初始资金) 的 252 / 交易日数次方 − 1 | 252 为计算假设，短样本外推不可靠 |
+| 夏普 | 日超额收益均值 / 样本标准差 × √252 | 假定年无风险收益 2.5%，折算为日复利；不是实时利率 |
+| 索提诺 | 日超额收益均值 / 下行偏差 × √252 | 下行偏差取所有日超额收益负值平方的均值再开方 |
+| 卡玛 | 年化收益 / 最大回撤 | 回撤为零时软件返回 0，不能解释为安全或稳定 |
+
+样本不足或分母为零时，底层部分比率返回 0。没有亏损样本、没有已实现盈亏或没有波动时，应报告“无法据此判断”，而不是把零值理解成可靠估计。页面对不足 20 个交易日的年化收益和夏普显示“样本较短”；20 日只是展示门槛，不代表统计充分。
+
+## 基准、仓位与交易
+
+沪深 300 曲线使用区间开始前最后一个可用收盘价作为本金基点，让首日涨跌与策略首日收益处于同一区间。缺少这个基点时省略基准，不把首日收盘强制设成零收益。“相对沪深 300”为两者同期累计收益之差，单位是百分点；该价格指数基准不模拟策略交易费用。
+
+“已观察最大单只仓位”取完整、可对账的账户快照中，单只持仓市值 / 总资产的最大值。页面同时给出快照数量；它不是每个瞬间的仓位上限，也不能单独证明建仓违规。没有合格快照时显示“未记录”。旧版“单笔建仓比例（旧估算）”不等于实际持仓集中度。
+
+年化双边换手倍数 = 买入和卖出成交金额之和 / 初始资金 / 交易日数 × 252，单位为“倍”，不是百分比。胜率按具有已实现盈亏的卖出记录计算，部分卖出可能单独计数；优化实验要求的“完整退出次数”另行核对，不能用成交笔数替代。
+
+卖出成交的 `pnl` 已扣除本次卖出费用，尚未分摊买入佣金；“按证券归并”的已实现盈亏会再按卖出比例扣除买入佣金。因此两处数字可能不同。账户净值已经扣除实际支付的全部费用；做已实现、未实现与费用归因时，先按完整现金流对账，避免重复扣费。胜率沿用成交 `pnl` 口径，不等同于双边费用后的完整往返交易胜率。
+
+## 成交费用与保护退出
+
+新工具合同 v8 的历史回测按成交日计算卖出印花税：本项目支持的现代数据区间内，2023-08-28 前为成交金额的 0.1%，当日及之后为 0.05%。减半日期来自[财政部、税务总局公告](https://www.mof.gov.cn/jrttts/202308/t20230828_3904235.htm)。佣金模型为双边 0.025%，每笔至少 5 元，费用取到分；这是模拟假设，不是用户的券商实际报价。该模型没有完整模拟所有过户费、市场冲击和成交排队成本。
+
+旧工具合同保留原先的固定税率，以便原录制能够按原环境回放。请查看结果里的 `fee_model`，不要将不同费用合同的结果直接归因于策略修改。
+
+保护条件在入场时冻结。比如严格小于 7.74 才退出，等于 7.74 不触发；T+1 或不可成交状态可能推迟实际退出。复盘页面分别保留原始登记、触发事件和真实成交，不把自动退出拼接到其后无关的模型回复上。
+
+## 给 Codex 的复盘要求
+
+> 请逐日还原现金加全部持仓市值；核对最新可见报价、费用、本金至首日的回撤和基准起点。逐笔检查规则、反证、原始保护条件和实际触发；区分完整记录与当时实际显示内容。审计和回放通过后，再判断证据是否支持优化结论。
+
+机器审计检验记录与边界，回放检验记录动作的一致性。两者都不能替代策略语义复盘，也不证明未来收益。进入[策略优化实验](strategy-optimization.md)前，保留样本外区间和完整退出门槛；两日演示应允许以“证据不足”结束。
+
+---
+
+<!-- source: docs/continuous-paper.md -->
+
+---
+seo_title: Codex 连续模拟账户：跨日持仓、暂停恢复与运行边界
+description: TraderHarness 连续模拟账户保留资金、持仓、T+1、策略记忆与条件单，通过落盘回执、调用预算和实时窗口检查支持 Codex 模拟交易。
+lang: zh-CN
+schema_type: TechArticle
+---
+
+# 持仓和策略记忆，都留在同一个账户
+
+连续模拟账户适合观察冻结策略在后续市场中的执行。账户跨交易日保留资金、持仓、策略记忆、冻结退出计划和条件单；重启不会重新发一笔初始资金。账户使用模拟资金，不连接真实券商。
+
+在本地工作台选择“模拟账户”，新建账户并选择冻结策略、初始资金和执行来源。“后台 Codex”可选择本机可用的模型与推理强度，无需额外模型密钥；“当前 Codex 对话”需用 [Skill](codex-skill.md) 连接执行会话。创建后的账户默认暂停，启动是独立操作。
+
+## 运行和恢复
+
+| 情况 | 账户行为 |
+|---|---|
+| 收市或非交易日 | 等待下一个交易日，保留账户状态 |
+| 用户暂停 | 保存已确认状态，停止交易及条件单执行 |
+| 服务重启 | 保留原来的运行意图；暂停账户仍暂停 |
+| 指令响应丢失 | 同一请求返回已确认回执，不重复成交 |
+| 旧执行上下文已失效 | 先检查账户和新阶段，不在新价格下补执行旧指令 |
+| 报价不完整或过期 | 拒绝使用它成交；持仓行情异常会中断并提示恢复 |
+| Codex 错过窗口 | 标记执行缺口，迟到指令不成交 |
+| 缺少日终总结 | 只保留环境结算记录，不冒充策略复盘 |
+
+后台执行可在 Codex 窗口关闭后继续，电脑仍需保持开机、联网。手动对话模式需要执行会话在线。两种方式都不会补造离线期间的交易，每日调用预算跨重启累计。Windows 登录后自启、后台控制和异常通知见[后台执行说明](background-execution.md)。
+
+保护价格和条件单数量会按环境记录的除权除息事件调整，保留调整前后的记录；未执行买入条件需要重新确认。模拟撮合以可见完整报价和交易窗口为准，不能代表真实队列成交、券商延迟或实际冲击成本。
+
+**验收状态：** 当前已完成账户创建/等待/暂停/重启的浏览器验证，以及持久化、T+1、条件单、超时和失败写盘测试；实际开市运行及跨真实交易日的连续验收仍在进行。周末创建账户和离线测试不能替代这两项验收。
+
+原“单日对比实验”仍可单独使用；它不共享连续账户的资金与记忆。
+
+---
+
+<!-- source: docs/codex-plugin.md -->
+
+---
+title: TraderHarness Codex Skill：设计、回测并优化交易 Agent
+description: 用仓库级 Skill 让 Codex 创建交易 Agent、指定模型运行可审计回测，并分析策略遵循度、收益、回撤与优化空间。
+---
+
+# TraderHarness Codex Skill
+
+仓库级 `$traderharness` Skill 让当前 Codex 登录会话直接承担交易 Agent 的决策，不再要求用户另外配置模型 API Key。它可以从策略讨论开始，生成并验证 Agent Card，再把主回测循环交给指定模型的 Codex 子 Agent，最后基于可追溯证据分析策略遵循度、收益、回撤和优化空间。Codex 只负责研究与选择下一步动作；历史时钟、点时行情、工具权限、组合、撮合、掩码和工件仍由 TraderHarness 控制。
+
+## 安装
+
+第一次了解项目，可以先[查看已录制的结果](masking-ab-showcase.md)，无需安装或下载行情。设计策略和创建 Agent Card 也不需要先下载数据。
+
+Codex 工作流目前使用源码版本，公开 PyPI 1.1.0 尚未包含它。取得本仓库后，在仓库根目录创建 Python 3.10–3.12 虚拟环境：
+
+```bash
+git clone https://github.com/HephaestLab/TraderHarness.git
+cd TraderHarness
+python -m venv .venv
+```
+
+Windows 使用 `.venv\Scripts\python.exe`，macOS/Linux 使用 `.venv/bin/python`。以下以 Windows 为例，macOS/Linux 替换解释器路径即可：
+
+```text
+.venv\Scripts\python.exe -m pip install -e ".[codex,data,ui]"
+.venv\Scripts\python.exe scripts/codex_doctor.py
+```
+
+诊断会检查解释器、依赖、Skill 引用和项目文件，并给出修复步骤；加 `--json` 可供 Codex 读取。检查成功表示本地依赖就绪，还需要在 Codex 中确认工具连接，并验证回测区间的数据覆盖。
+
+准备运行回测时，再用同一解释器执行：
+
+```text
+.venv\Scripts\python.exe -m traderharness data download --full
+.venv\Scripts\python.exe -m traderharness data doctor --start 2022-03-14 --end 2022-03-14
+```
+
+已有完整数据可跳过下载。首次下载耗时取决于网络；真实回测不使用缩小股票池或合成行情代替。Codex 决策会使用当前账户额度，“无需额外 API Key”不等于没有用量消耗。
+
+仓库内已经包含：
+
+```text
+.agents/skills/traderharness/       # 用户入口与完整工作流
+.codex/config.toml                  # 自动连接本地 TraderHarness 工具
+plugins/traderharness/
+├── .codex-plugin/plugin.json
+├── .mcp.json
+├── scripts/launch_mcp.py
+└── skills/traderharness-backtest/
+```
+
+用 Codex 打开并信任这个仓库，再新建一个任务。Codex 通过 `.agents/skills/traderharness/` 发现 Skill，通过 `.codex/config.toml` 连接本地工具。启动器优先使用仓库的 `.venv`，否则使用当前 Python；请让 Codex 调用 `inspect_runtime` 确认连接。依赖或配置刚发生变化时，新任务可以重新加载工具。项目配置的信任规则见 [Codex 官方配置说明](https://learn.chatgpt.com/docs/config-file/config-basic)。
+
+`plugins/traderharness/` 仍保留为跨仓库分发包；它复用同一个后端和执行合同，不是另一套实现。
+
+## 使用
+
+可以直接对 Codex 说：
+
+```text
+使用 $traderharness，先检查环境和数据覆盖，用 trend-breakout 做
+2022-03-14 单日双重遮罩回测。沿用当前 Codex 模型，完成后验证 replay，
+打开结果并解释每笔交易。
+```
+
+先完成一个交易日，再延长区间或比较模型。工作台由 Codex 启动时会显示“Codex 托管”，从当前对话发起实验即可。
+
+> 使用 `$traderharness`，先把我的“放量突破、跌破结构位退出”思路整理成可验证的交易 Agent，并安装 Agent Card。
+
+> 使用 `$traderharness`，让 `gpt-5.6-terra`、`high` 推理强度的 Codex 子 Agent，做 2024-03-04 到 2024-03-08 的双重遮罩回测；结束后执行无模型 replay 验证。
+
+> 使用 `$traderharness` 深度复盘这个结果：逐笔检查是否符合 Agent Card，解释收益和最大回撤来源，再给出按优先级排列、可做样本外验证的优化实验。
+
+Skill 会按需要完成运行检查、策略结构化、Agent Card 创建、工作台启动、回测会话创建、子 Agent 逐阶段决策、检查点、审计和结果交付。较长区间默认每五个交易日进行一次干净上下文交接；环境状态仍留在 TraderHarness 中。未指定模型时，执行子 Agent 继承当前 Codex 任务的模型和推理强度。
+
+创建 Agent Card 时可先让 Codex 把草稿写到 `.codex-work/agent-cards/`，再验证安装：
+
+```bash
+traderharness agent create .codex-work/agent-cards/my-agent.json
+```
+
+保存的回测结果可生成有界证据包，供独立的策略遵循与绩效归因子 Agent 复核：
+
+```bash
+traderharness review result.json --output .codex-work/reviews/result.review.json
+```
+
+新生成的结果会保存当次 Agent Card 快照以及编排器声明的 Codex 模型/推理强度；因此复盘不会误用后来修改过的卡。模型字段用于实验追踪，并不是 TraderHarness 从 Codex 宿主取得的独立证明。旧结果若没有快照，Skill 会明确降低策略遵循度判断的置信度。复盘只引用可见决策摘要、工具调用、成交和净值路径，不声称读取隐藏思维链，也不会把回测后才出现的行情当作当时的决策依据。
+
+## 协议保证
+
+- 每个决策回合都带单次有效的 `phase_token`，旧观察不能继续下单。
+- 插件的 30 个 Agent 工具直接继承 v5 原生输入 Schema、说明、样例和错误修复合同。
+- 写动作使用 `request_id` 幂等；完全重复会去重，内容冲突会拒绝。
+- 所有工具最终仍由原生 `AgentLoop` 和 `ToolRegistry` 执行；订单只能进入 `TradingBus.place_order()`。
+- `actions.jsonl` 保存外部动作链，Replay Bundle 保存遮罩后的完整请求与响应指纹。
+- `audit_run(verify_replay=true)` 会在无 Codex、无模型网络调用的情况下重放并比较成交、净值、指标与行为统计。
+
+## Codex 工作台
+
+当前版本采用“对话控制卡 + 完整 Web App”的组合形态：
+
+- MCP Apps 资源 `ui://traderharness/workbench-v2.html` 在对话中只显示运行状态、当前阶段、关键指标和“打开完整工作台”入口；
+- `render_traderharness_workspace` 会在同一个 MCP 进程里按需启动 localhost WebUI，因此 Codex 回测、实时进度和结果页共享同一份运行状态；
+- 完整的 Dashboard、Agents、Live、Results、Compare、Paper 和 Settings 继续复用现有 React WebUI，不再维护一套功能残缺的内嵌副本；
+- 页面通过 WebMCP 注册 `lookup_traderharness_context`、`list_traderharness_visible_context`、`navigate_traderharness` 和 `focus_traderharness_item`。Codex 可以读取当前页面、结果、Agent、标签页，以及视口内成交、股票、决策、工具调用等对象的有界证据、稳定标识和屏幕矩形；
+- 支持 MCP Apps UI 的宿主仍可把控制卡全屏或画中画，但完整研究体验默认在 Codex 自带浏览器中打开。
+
+在 Results 中统一使用 Codex 内置浏览器的原生 Annotation 模式：可以点击任意元素，也可以拖框任意页面区域，然后在 Codex 原生浮动评论框中提问。TraderHarness 不再渲染自己的选择面板，也不接管图表拖拽；它只在后台提供当前视口内交易对象的有界结构化上下文，不把完整轨迹或原始数据集注入对话。
+
+Codex 原生 Annotation 是视觉选择的唯一权威入口。当前公开页面接口不会把原生标注的内部事件或坐标直接交给站点 JavaScript，因此 `list_traderharness_visible_context` 返回视口内结构化对象及其矩形，由 Codex 根据标注区域、标签、文本和标识进行对应。WebMCP 由宿主按版本、模型和能力注入；未连接时仍可使用原生标注与浏览器页面检查，不因此降级 Results 功能，也不会出现第二套页面浮窗。
+
+宿主不支持 MCP Apps 或 WebMCP 时，全部回测操作仍可通过文本工具完成；`open_result` 继续返回 localhost 深链。也可以手动启动独立 WebUI，但只能监听本机地址：
+
+```bash
+traderharness ui
+```
+
+## 当前边界
+
+当前版本支持本地 stdio、对话控制卡、Codex 内置浏览器中的完整工作台、WebMCP 页面上下文、历史回测、单/多 Agent 顺序执行、同一 MCP 进程内的检查点交接和无模型 replay。它不连接券商，不执行真实订单，也不提供投资建议。Codex 驱动模拟盘和 MCP 进程崩溃后的环境级恢复属于后续扩展。Codex 目前没有公开的插件固定侧边栏注册接口；官方开放后，可在不改变回测协议的前提下新增侧边栏外壳。
+
+架构权衡和分阶段路线见[插件化开发设计](design/traderharness-codex-plugin.md)。
 
 ---
 

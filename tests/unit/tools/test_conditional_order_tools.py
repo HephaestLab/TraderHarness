@@ -1,11 +1,13 @@
 """Conditional-order tools expose audited state without bypassing masking."""
 
+import json
 from datetime import date
 from decimal import Decimal
 
 import pandas as pd
 import pytest
 
+from traderharness.agents.loop import _serialize_tool_result
 from traderharness.core.engine import MarketData, TradingBus
 from traderharness.core.entity_masking import EntityMasker
 from traderharness.core.events import EventBus
@@ -119,3 +121,37 @@ async def test_v5_uses_relative_expiry_on_input_and_output():
     assert "expires_day_index" not in created["order"]
     assert listed["orders"][0]["expires_in_trading_days"] == 5
     assert "expires_day_index" not in listed["orders"][0]
+
+
+@pytest.mark.asyncio
+async def test_v9_can_read_every_condition_and_lookup_one_without_losing_displayed_rows():
+    ctx = _context()
+    ctx.tool_contract_version = "v9"
+    registry = ToolRegistry(contract_version="v9")
+    registry.register(LIST_CONDITIONAL_ORDERS)
+    for _ in range(20):
+        ctx._bus.create_conditional_order(
+            agent_id="agent", stock_code="600519", side="sell", quantity=0,
+            comparator="price_lt", trigger_price=Decimal("9.4"), reasoning="frozen reason " * 500,
+            protective=True,
+        )
+    ids = []
+    offset = 0
+    while offset is not None:
+        result = await registry.execute("list_conditional_orders", {"status": "active", "offset": offset}, ctx)
+        assert result["success"], result
+        displayed = json.loads(_serialize_tool_result(result, contract_version="v9"))
+        assert displayed["total"] == 20
+        assert displayed["count"] == len(displayed["orders"]) == 5
+        assert all(order["trigger_price"] == 9.4 and order["comparator"] == "price_lt" for order in displayed["orders"])
+        ids.extend(order["order_id"] for order in displayed["orders"])
+        offset = displayed["next_offset"]
+    assert len(ids) == len(set(ids)) == 20
+    single = await registry.execute("list_conditional_orders", {"status": "all", "order_id": ids[-1]}, ctx)
+    assert single["count"] == single["total"] == 1
+    assert single["orders"][0]["order_id"] == ids[-1]
+    missing = await registry.execute("list_conditional_orders", {"order_id": "cond-absent"}, ctx)
+    assert missing["orders"] == [] and missing["next_offset"] is None
+    ctx.tool_contract_version = "v8"
+    old_schema = LIST_CONDITIONAL_ORDERS.to_openai_schema(contract_version="v8", ctx=ctx)
+    assert "offset" not in old_schema["function"]["parameters"]["properties"]

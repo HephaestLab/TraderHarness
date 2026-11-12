@@ -1,0 +1,38 @@
+{
+  "start_date": "2022-03-14",
+  "end_date": "2022-03-15",
+  "initial_cash": 100000,
+  "mask_dates": true,
+  "mask_entities": true,
+  "entity_mask_seed": 42,
+  "entity_mask_style": "opaque",
+  "agents": [
+    {
+      "id": "pit-fixed-policy",
+      "name": "点时数据固定规则验收",
+      "model": "offline-visible-rule",
+      "persona": "你执行独立固定规则环境验收，不评价投资策略。盘前使用可见成交量筛选五至二十元股票，第一名只买一手，下一交易日开盘全部退出。检查公告但不将公告当作交易信号。",
+      "require_phase_completion": true,
+      "max_pre_iterations": 6,
+      "max_window_iterations": 4,
+      "allowed_tools": [
+        "screen_stocks",
+        "get_announcements",
+        "get_stock_price",
+        "add_watchlist",
+        "get_portfolio",
+        "place_order",
+        "complete_phase",
+        "finish_day"
+      ]
+    }
+  ],
+  "provenance": {
+    "decision_source": "offline_fixed_rule",
+    "description": "固定规则在真实全市场历史数据上的录制；回放不调用模型，不代表模型策略表现。",
+    "visibility_policy": "announcement_available_at_v1",
+    "model_calls": 0
+  },
+  "cassette": "fixed_rule_pit_v1.jsonl",
+  "cassette_sha256": "c44a053805df4c0310ba62d01e20540eaf7718bdfbb89726d06795b41eb8ec4f"
+}

@@ -1,0 +1,23 @@
+{
+  "name": "traderharness",
+  "version": "0.1.0+codex.20260827034413",
+  "description": "Use Codex as the decision Agent inside TraderHarness while preserving point-in-time data, native tool contracts, matching, masking, replay, and result audits.",
+  "author": {
+    "name": "HephaestLab"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "TraderHarness",
+    "shortDescription": "Auditable A-share Agent backtests powered by Codex.",
+    "longDescription": "Run TraderHarness Agent Cards with Codex as the reasoning backend while the local harness enforces point-in-time observations, phase tools, matching, checkpoints, replay, and audits. A compact conversation card opens the complete TraderHarness app in Codex Browser, where native Annotation is paired with bounded WebMCP audit context.",
+    "developerName": "HephaestLab",
+    "category": "Productivity",
+    "capabilities": [
+      "skills",
+      "mcp",
+      "ui"
+    ],
+    "defaultPrompt": "Open the TraderHarness control card, inspect runtime readiness, and open the complete workbench in Codex Browser. Use native Annotation for visual questions and WebMCP for exact visible audit context."
+  },
+  "mcpServers": "./.mcp.json"
+}

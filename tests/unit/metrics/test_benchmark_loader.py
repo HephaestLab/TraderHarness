@@ -30,8 +30,8 @@ def test_missing_index_returns_empty_instead_of_fake_market_proxy(tmp_path):
 def test_loads_and_normalizes_real_index_file(tmp_path):
     pd.DataFrame(
         {
-            "date": pd.to_datetime(["2024-03-01", "2024-03-04"]),
-            "close": [3500.0, 3535.0],
+            "date": pd.to_datetime(["2024-02-29", "2024-03-01", "2024-03-04"]),
+            "close": [3500.0, 3500.0, 3535.0],
         }
     ).to_parquet(tmp_path / "index_300.parquet", index=False)
 

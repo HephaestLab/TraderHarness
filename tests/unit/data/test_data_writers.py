@@ -99,3 +99,49 @@ def test_min5_writer_rebuilds_only_affected_year_and_deduplicates(tmp_path):
     assert result.rows_added == 1
     assert saved["close"].tolist() == [101.0, 102.0]
     assert (root / "year=2023" / "part.parquet").read_bytes() == untouched_before
+
+
+def test_minute_merge_retains_source_contract_across_legacy_and_new_shards(tmp_path):
+    root = tmp_path / "5min_clean"
+    old = root / "year=2024"
+    old.mkdir(parents=True)
+    _min5("2024-03-01", 100).to_parquet(old / "part.parquet", index=False)
+    incoming = tmp_path / "validated.parquet"
+    _min5("2024-03-04", 101).assign(data_source="tdx", quality_version=2).to_parquet(incoming, index=False)
+    writer = Min5PartitionWriter(root)
+    writer.merge_files([incoming])
+    saved = pd.read_parquet(old).sort_values("datetime")
+    assert saved["data_source"].tolist() == ["unknown", "tdx"]
+    assert saved["quality_version"].tolist() == [0, 2]
+    assert writer.merge_files([incoming]).rows_added == 0
+
+
+def test_expensive_share_does_not_get_a_larger_price_conflict_allowance(tmp_path):
+    root = tmp_path / "5min_clean"
+    old = root / "year=2024"
+    old.mkdir(parents=True)
+    frame = _min5("2024-03-01", 1278).assign(open=1278, high=1278, low=1278)
+    frame.to_parquet(old / "part.parquet", index=False)
+    incoming = tmp_path / "other.parquet"
+    frame.assign(close=1278.05, high=1278.05).to_parquet(incoming, index=False)
+    kept, conflicts = Min5PartitionWriter(root).isolate_conflicts([incoming])
+    assert not kept
+    assert len(conflicts) == 1
+
+
+def test_same_year_mixed_provenance_schema_remains_readable_during_conflict_scan_and_merge(tmp_path):
+    root = tmp_path / "5min_clean"
+    folder = root / "year=2024"
+    folder.mkdir(parents=True)
+    # New-format file first: the old file must not be forced to expose columns
+    # it never had. Both historical rows must survive the year rebuild.
+    _min5("2024-03-01", 100).assign(data_source="sina", quality_version=2).to_parquet(folder / "a.parquet", index=False)
+    _min5("2024-03-04", 101).to_parquet(folder / "b.parquet", index=False)
+    incoming = tmp_path / "incoming.parquet"
+    _min5("2024-03-05", 101).assign(data_source="tdx", quality_version=2).to_parquet(incoming, index=False)
+    writer = Min5PartitionWriter(root)
+    kept, conflicts = writer.isolate_conflicts([incoming])
+    assert kept == [incoming] and not conflicts
+    assert writer.merge_files(kept).rows_added == 1
+    saved = pd.read_parquet(folder).sort_values("datetime")
+    assert saved.data_source.tolist() == ["sina", "unknown", "tdx"]

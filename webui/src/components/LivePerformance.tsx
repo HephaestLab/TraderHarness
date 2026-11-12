@@ -13,6 +13,7 @@ interface LivePerformanceProps {
   returnsPct: Record<string, number>;
   /** 近窗口事件速率（条/秒）。 */
   eventsPerSecond: number;
+  settledOnly?: boolean;
 }
 
 function formatEquity(value: number) {
@@ -37,6 +38,7 @@ export function LivePerformance({
   context,
   returnsPct,
   eventsPerSecond,
+  settledOnly = false,
 }: LivePerformanceProps) {
   const [hovered, setHovered] = useState<number | null>(null);
 
@@ -92,9 +94,9 @@ export function LivePerformance({
           <strong>
             {context.totalDays > 0
               ? `第 ${done} / ${context.totalDays} 个交易日`
-              : "等待回测启动"}
+              : context.status === "running" ? "已启动，等待首日日终" : "尚无结算进度"}
           </strong>
-          {context.date ? <small>当前日期 {formatDate(context.date)}</small> : null}
+          {context.date ? <small>{settledOnly ? "最近结算" : "当前日期"} {formatDate(context.date)}</small> : null}
         </div>
         <div className="lp-progress-track" aria-hidden="true">
           <i style={{ width: `${progressPct}%` }} />
@@ -109,10 +111,8 @@ export function LivePerformance({
           {context.agents.map((agent) => {
             const points = context.equity[agent.id] ?? [];
             const latest = points.at(-1)?.[1];
-            const first = points[0]?.[1];
-            const official = returnsPct[agent.id];
-            const returnPct =
-              official ?? (latest != null && first ? (latest / first - 1) * 100 : null);
+            const official = returnsPct[agent.id] ?? context.returnsPct?.[agent.id];
+            const returnPct = typeof official === "number" && Number.isFinite(official) ? official : null;
             return (
               <div className="lp-agent-row" key={agent.id}>
                 <i className="lp-dot" style={{ background: agent.color }} />

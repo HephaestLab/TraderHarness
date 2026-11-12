@@ -31,6 +31,8 @@ async def handle_get_business_segments(params: dict, ctx: ToolContext) -> dict:
     # Get the latest report period
     latest_report = visible["report_date"].max()
     latest = visible[visible["report_date"] == latest_report]
+    if getattr(ctx, "tool_contract_version", None) == "v13":
+        latest = latest[latest["pub_date"] == latest["pub_date"].max()]
 
     # Group by segment_type
     result = {
@@ -52,6 +54,24 @@ async def handle_get_business_segments(params: dict, ctx: ToolContext) -> dict:
             else:
                 seg["revenue_billion"] = round(float(revenue) / 1e8, 2)
         result["segments"].append(seg)
+
+    if getattr(ctx, 'tool_contract_version', None) == 'v13':
+        from traderharness.data.business_segments import inspect_segments
+
+        quality = inspect_segments(latest)
+        result['segments'] = [seg for seg in result['segments'] if isinstance(seg['name'], str) and seg['name'].strip()]
+        result['usable_for_direct_business_fit'] = bool(result['segments'])
+        result['data_quality'] = {
+            **quality,
+            'next_tools': [] if quality['status'] == 'ready' else ['get_stock_info', 'get_announcement_evidence'],
+            'detail': (
+                '已公开的主营分部与收入占比可用。' if quality['status'] == 'ready' else
+                '主营名称可用，收入占比披露不完整；可判断业务内容，不得编造精确收入贡献。'
+                if quality['status'] == 'partial' else
+                '当前可见记录没有可识别的主营名称，不能作为直接主营证据。'
+                '同一天重复查询不会补齐；按冻结策略核验行业或公告依据，仍不足则明确记录数据阻塞。'
+            ),
+        }
 
     return result
 

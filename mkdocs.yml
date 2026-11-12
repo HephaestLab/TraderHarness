@@ -1,5 +1,5 @@
 site_name: TraderHarness
-site_description: Leakage-resistant backtesting, deterministic replay, and auditable trajectories for autonomous LLM trading agents on China A-shares
+site_description: Test trading strategies with Codex — natural-language rules, masked A-share backtests, trade evidence, controlled optimization and continuous paper accounts
 site_url: https://hephaestlab.github.io/TraderHarness/
 site_author: HephaestLab
 docs_dir: docs/en
@@ -68,6 +68,11 @@ markdown_extensions:
 
 nav:
   - Overview: index.md
+  - Codex Skill: codex-skill.md
+  - Strategy Optimization: strategy-optimization.md
+  - Understanding Results: metrics.md
+  - Continuous Paper Accounts: continuous-paper.md
+  - Models and Background Execution: background-execution.md
   - Agent Backtesting Guide: guides/agent-stock-backtesting.md
   - Masked vs Unmasked: masking-ab-showcase.md
   - Quickstart: quickstart.md
@@ -76,6 +81,8 @@ nav:
   - Comparison: comparison.md
   - Multi-role Committees: design/multi-role-agent.md
   - Agent Tool Contract v5: design/agent-tool-contract-v5.md
+  - Codex Plugin Development Design: design/traderharness-codex-plugin.md
+  - Optional Codex Plugin: codex-plugin.md
   - Trajectories for RL and Evaluation: training-data.md
   - Data and Licensing: data.md
   - Daily Paper Trading: paper-trading.md

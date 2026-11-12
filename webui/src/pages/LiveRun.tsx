@@ -3,13 +3,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { api, eventSocketUrl } from "../api";
 import { ErrorNotice, Metric, PageHeader } from "../components/Metric";
-import { LivePerformance } from "../components/LivePerformance";
+import { LiveWorkspace } from "../components/LiveWorkspace";
+import "../live-panel.css";
+import { StructuredPayload } from "../components/StructuredPayload";
 import { OfficeFloor } from "../components/OfficeFloor";
+import { ExecutorJobPanel } from "../components/Execution";
 import {
   EVENT_GROUP_LABELS,
   buildRunContext,
   eventAgentId,
-  eventRate,
   filterEvents,
   type EventGroup,
 } from "../liveDerived";
@@ -20,6 +22,7 @@ import {
   sideLabel,
   statusLabel,
   toolLabel,
+  windowLabel,
 } from "../locale";
 import type { AgentCard, LiveEvent, RunState } from "../types";
 
@@ -32,20 +35,21 @@ const MAX_RENDERED_EVENTS = 80;
 // 进度 / 净值曲线依赖的里程碑事件量很小（每交易日两条），单独累积，
 // 不被上面的滚动缓冲淘汰，保证长时间运行的曲线完整。
 const MILESTONE_TYPES = new Set(["run_start", "day_start", "day_end", "run_end"]);
-const RATE_WINDOW_MS = 10_000;
 const GROUP_ORDER: EventGroup[] = ["all", "phase", "tool", "order", "error", "think"];
 
-interface EquitySnapshot {
-  equity: number;
-  return_pct: number;
-}
-
 function eventLabel(event: LiveEvent) {
+  const codexLabel = ({ checkpoint: "已保存恢复记录", checkpoint_resumed: "已恢复运行记录", process_recovery: "恢复进程", run_finalizing: "正在整理运行结果", cancel_requested: "收到取消请求", pause_requested: "收到暂停请求", run_continued: "恢复执行" } as Record<string, string>)[String(event.data.codex_action_type ?? "")];
+  if (codexLabel) return codexLabel;
   if (event.type === "phase_change") return `阶段 · ${phaseLabel(String(event.data.phase ?? ""))}`;
   if (event.type === "tool_call") return `工具 · ${toolLabel(String(event.data.tool ?? ""))}`;
   if (event.type === "order_placed") return `订单 · ${sideLabel(String(event.data.side ?? ""))}`;
   if (event.type === "run_error") return `错误 · ${String(event.data.error ?? "")}`;
   return eventTypeLabel(event.type);
+}
+
+function EventDetails({event}: {event: LiveEvent}) {
+  const [open,setOpen] = useState(false);
+  return <details onToggle={e=>setOpen(e.currentTarget.open)}><summary>查看事件详情</summary>{open && <StructuredPayload value={event.data}/>}</details>;
 }
 
 export function LiveRun() {
@@ -56,13 +60,14 @@ export function LiveRun() {
   const [events, setEvents] = useState<LiveEvent[]>([]);
   const [milestones, setMilestones] = useState<LiveEvent[]>([]);
   const [eventCount, setEventCount] = useState(0);
-  const [returnsPct, setReturnsPct] = useState<Record<string, number>>({});
   const [groupFilter, setGroupFilter] = useState<EventGroup>("all");
   const [agentFilter, setAgentFilter] = useState("all");
   const [paused, setPaused] = useState(false);
   // 暂停滚动时冻结渲染快照；新事件继续在 events 里累积。
   const [snapshot, setSnapshot] = useState<LiveEvent[]>([]);
   const [error, setError] = useState("");
+  const [runLoadError, setRunLoadError] = useState("");
+  const [runListError, setRunListError] = useState("");
   const [socketState, setSocketState] = useState("offline");
   const [runList, setRunList] = useState<RunState[]>([]);
   const [listLoaded, setListLoaded] = useState(false);
@@ -80,10 +85,11 @@ export function LiveRun() {
       .then((list) => {
         setRunList(list);
         setListLoaded(true);
+        setRunListError("");
       })
       .catch((reason: Error) => {
         setListLoaded(true);
-        setError(reason.message);
+        setRunListError(reason.message);
       });
   }, []);
 
@@ -91,6 +97,12 @@ export function LiveRun() {
     api.agents().then(setAgents).catch((reason: Error) => setError(reason.message));
     refreshRuns();
   }, [refreshRuns]);
+
+  useEffect(() => {
+    if (!runListError) return;
+    const timer = window.setInterval(refreshRuns, 2000);
+    return () => clearInterval(timer);
+  }, [runListError, refreshRuns]);
 
   // 没有指定运行时，自动打开最近的一个（优先仍在运行中的）。
   useEffect(() => {
@@ -111,18 +123,25 @@ export function LiveRun() {
     setEvents([]);
     setMilestones([]);
     setEventCount(0);
-    setReturnsPct({});
     setGroupFilter("all");
     setAgentFilter("all");
     setPaused(false);
     setSnapshot([]);
+    setRun(null);
+    setRunLoadError("");
     let socket: WebSocket | null = null;
     let timer: number | undefined;
     let pollTimer: number | undefined;
     let stopped = false;
     let finished = false;
     const load = () =>
-      api.run(runId).then(setRun).catch((reason: Error) => {
+      api.run(runId).then((state) => {
+        if (stopped) return;
+        setRun(state);
+        setRunLoadError("");
+        finished = TERMINAL.has(state.status);
+      }).catch((reason: Error) => {
+        if (stopped) return;
         // URL 未指定运行时，本地记忆的运行 ID 可能已随服务重启失效：
         // 清除记忆并回退到"自动选择最近运行"，而不是困在报错页。
         if (!paramRunId) {
@@ -130,7 +149,7 @@ export function LiveRun() {
           refreshRuns();
           return;
         }
-        setError(reason.message);
+        setRunLoadError(reason.message);
       });
     // The run_end event races the manager persisting the result artifact, so
     // a single status fetch can still observe "running"; poll briefly until
@@ -138,12 +157,15 @@ export function LiveRun() {
     const pollUntilTerminal = (attempt = 0) => {
       api.run(runId)
         .then((state) => {
+          if (stopped) return;
           setRun(state);
+          setRunLoadError("");
+          finished = TERMINAL.has(state.status);
           if (!stopped && !TERMINAL.has(state.status) && attempt < 30) {
             pollTimer = window.setTimeout(() => pollUntilTerminal(attempt + 1), 1000);
           }
         })
-        .catch((reason: Error) => setError(reason.message));
+        .catch((reason: Error) => { if (!stopped) setRunLoadError(reason.message); });
     };
     const accept = (incoming: LiveEvent) => {
       if (seen.current.has(incoming.sequence)) return;
@@ -158,18 +180,7 @@ export function LiveRun() {
       if (MILESTONE_TYPES.has(incoming.type)) {
         setMilestones((current) => [...current, incoming]);
       }
-      if (incoming.type === "day_end" && incoming.data.equity) {
-        const snapshots = incoming.data.equity as Record<string, EquitySnapshot>;
-        setReturnsPct((current) => {
-          const next = { ...current };
-          for (const [id, snapshot] of Object.entries(snapshots)) {
-            if (typeof snapshot?.return_pct === "number") next[id] = snapshot.return_pct;
-          }
-          return next;
-        });
-      }
       if (["run_end", "run_error", "error"].includes(incoming.type)) {
-        finished = true;
         pollUntilTerminal();
       }
     };
@@ -182,7 +193,7 @@ export function LiveRun() {
         setSocketState("live");
       };
       socket.onmessage = (message) => {
-        accept(JSON.parse(message.data) as LiveEvent);
+        if (!stopped) accept(JSON.parse(message.data) as LiveEvent);
       };
       socket.onclose = () => {
         setSocketState("offline");
@@ -195,11 +206,13 @@ export function LiveRun() {
       };
     };
     load();
+    const statusTimer = window.setInterval(() => { if (!stopped && !finished) load(); }, 2000);
     connect();
     return () => {
       stopped = true;
       if (timer) window.clearTimeout(timer);
       if (pollTimer) window.clearTimeout(pollTimer);
+      if (statusTimer) window.clearInterval(statusTimer);
       socket?.close();
     };
   }, [runId, paramRunId, refreshRuns]);
@@ -222,10 +235,18 @@ export function LiveRun() {
   );
 
   const runContext = useMemo(
-    () => buildRunContext(milestones, visibleAgents, run?.status),
-    [milestones, visibleAgents, run?.status],
+    () => {
+      const context = buildRunContext(milestones, visibleAgents, run?.status);
+      const progress = run?.progress;
+      return progress && !progress.error ? {
+        ...context, dayIndex: (progress.completed_days ?? 0) - 1,
+        totalDays: progress.total_days ?? 0, date: progress.date ?? null,
+         equity: progress.equity ?? {},
+         returnsPct: progress.returns_pct ?? {},
+      } : context;
+    },
+    [milestones, visibleAgents, run],
   );
-  const eventsPerSecond = useMemo(() => eventRate(events, RATE_WINDOW_MS), [events]);
 
   const filter = useMemo(
     () => ({ types: groupFilter, agentId: agentFilter }),
@@ -257,38 +278,31 @@ export function LiveRun() {
     }
   }
 
-  // 没有选中任何运行时，也直接把办公室摆出来（全体智能体工位待命），
-  // 并提供演示 / 新建入口，不再要求手输运行 ID。
+  const [officeOpen, setOfficeOpen] = useState(false);
+  // Empty state starts with the user's next task, without empty visual panels.
   if (!runId) {
-    const idleAgents = agents.map((agent) => ({
-      id: agent.id,
-      name: agentDisplayName(agent.id, agent.name),
-    }));
-    const idleContext = buildRunContext([], idleAgents, "idle");
     return (
       <section>
         <PageHeader
           eyebrow="实时运行"
-          title="量化研究大厅"
-          description="办公室已就绪。启动一次回测，这里会实时直播智能体的每一步决策。"
+          title="回测运行"
+          description="启动一次回测，在这里观察账户、决策与已确认动作。"
         />
-        {error ? <ErrorNotice message={error} /> : null}
-        <div className="live-layout-v2">
-          <OfficeFloor agents={idleAgents} runContext={idleContext} />
+        {(error || runLoadError || runListError) ? <ErrorNotice message={error || runLoadError || runListError} /> : null}
+        <div className="idle-run-workspace">
           <div className="lp-rail">
             <aside className="panel lp-idle-panel" aria-label="启动回测">
               <span className="eyebrow">待命</span>
               <h2>{listLoaded ? "暂无运行记录" : "正在查询运行记录…"}</h2>
               <p>
-                办公室里的智能体已经在工位上待命。从免密演示快速体验，
-                或去工作台配置一次真实回测。
+                 新建一次历史回测，观察进度、收益和策略行动。
               </p>
               <div className="lp-idle-actions">
-                <button className="button primary" disabled={demoBusy} onClick={startDemo}>
+                <button className="button secondary" disabled={demoBusy} onClick={startDemo}>
                   <Play size={15} />
                   {demoBusy ? "正在启动…" : "运行免密演示"}
                 </button>
-                <button className="button secondary" onClick={() => navigate("/")}>
+                <button className="button primary" onClick={() => navigate("/backtests/new")}>
                   <Plus size={15} />
                   新建回测
                 </button>
@@ -301,11 +315,11 @@ export function LiveRun() {
   }
 
   return (
-    <section>
+    <section className="live-run-page">
       <PageHeader
         eyebrow="实时运行"
-        title="回测控制室"
-        description={`运行 ${runId.slice(0, 12)} · 带日志的 WebSocket 事件流`}
+        title="回测运行"
+        description={undefined}
         actions={
           <>
             {runList.length ? (
@@ -329,7 +343,7 @@ export function LiveRun() {
             {run && !TERMINAL.has(run.status) ? (
               <button
                 className="button danger"
-                onClick={() => api.cancelRun(runId).then(setRun)}
+                onClick={() => api.cancelRun(runId).then(setRun).catch((reason: Error) => setError(reason.message))}
               >
                 <Ban size={16} />
                 安全取消
@@ -346,35 +360,42 @@ export function LiveRun() {
                 查看研究档案 →
               </button>
             ) : null}
+            <button className="button" onClick={() => navigate('/backtests/new')}><Plus size={15}/>新建回测</button>
           </>
         }
       />
-      {error ? <ErrorNotice message={error} /> : null}
+      {run?.agents?.includes("pit-fixed-policy") ? (
+        <p role="status" className="run-announcement">固定规则演示正在回放真实历史行情录制，不调用模型，不代表模型策略表现。</p>
+      ) : null}
+      {(error || runLoadError || runListError) ? <ErrorNotice message={error || runLoadError || runListError} /> : null}
+
       {run?.status === "failed" && run.error ? (
         <ErrorNotice message={`回测失败：${run.error}`} />
       ) : null}
+      {run?.progress?.error ? <ErrorNotice message={run.progress.error} /> : null}
+      {run?.decision_provider === "codex_host" ? (
+        <p role="status" className="run-announcement">
+          {({ paused: "已暂停", interrupted: "运行已中断，等待恢复", waiting_agent: "等待 Codex 决策", created: "正在准备运行" } as Record<string, string>)[run.phase_state ?? ""] ?? statusLabel(run.status)}
+          {Object.entries(run.current_phases ?? {}).map(([id, phase]) => <span key={id}> · {agentNames.get(id) ?? id}：{phaseLabel(phase.phase)} {phase.sub_window ? windowLabel(phase.sub_window) : ""}</span>)}
+        </p>
+      ) : null}
+      <LiveWorkspace run={run} context={runContext} events={events}/>
+      {run?.decision_provider === "codex_host" && run.codex_models && <details className="live-control-section" open={run.status === 'failed' || run.status === 'paused' || undefined}><summary>执行控制与模型 · {Object.values(run.codex_models).map(model=>`${model.model} / ${model.reasoning_effort}`).join(' · ')}{run.budget ? ` · ${run.budget.accepted_calls} / ${run.budget.max_calls} 次调用` : ''}</summary><ExecutorJobPanel kind="backtest" targetId={runId} /></details>}
+      <details className="progressive-panel office-disclosure" onToggle={e=>setOfficeOpen(e.currentTarget.open)}><summary>像素办公室<span>查看执行者的状态动画</span></summary>{officeOpen && <OfficeFloor agents={visibleAgents} events={events} latestEvent={latest} runContext={runContext}/>}</details>
+      <details className="live-diagnostics"><summary>运行日志与连接 · {eventCount} 条事件</summary>
       <div className="metric-grid live-metrics">
         <Metric
           label="事件连接"
-          value={statusLabel(socketState)}
-          note={<><Radio size={13} /> 自动重连并按序去重</>}
-          tone={socketState === "live" ? "positive" : "warning"}
+           value={run && TERMINAL.has(run.status) && socketState === "offline" ? "已结束" : statusLabel(socketState)}
+           note={<><Radio size={13} /> {run && TERMINAL.has(run.status) && socketState === "offline" ? "事件流已关闭，可查看历史记录" : "连接中断后自动恢复"}</>}
+           tone={run && TERMINAL.has(run.status) || socketState === "live" ? "positive" : "warning"}
         />
         <Metric label="事件数量" value={eventCount} note="按事件序号去重" />
         <Metric label="执行者数量" value={run?.agents?.length ?? "—"} note="账户相互隔离" />
+        {run?.budget ? <Metric label="已用决策预算" value={`${run.budget.accepted_calls} / ${run.budget.max_calls}`} note={`剩余 ${run.budget.remaining_calls} 次；宿主 token 和费用另计`} /> : null}
       </div>
-      <div className="live-layout-v2">
-        <OfficeFloor
-          agents={visibleAgents}
-          latestEvent={latest}
-          runContext={runContext}
-        />
-        <div className="lp-rail">
-          <LivePerformance
-            context={runContext}
-            returnsPct={returnsPct}
-            eventsPerSecond={eventsPerSecond}
-          />
+      <div className="lr-event-layout">
+        <div>
           <aside className="event-stream panel">
             <div className="panel-heading">
               <div>
@@ -441,6 +462,7 @@ export function LiveRun() {
                             <span className="event-agent">{agentNames.get(owner) ?? owner}</span>
                           ) : null}
                         </small>
+                        <EventDetails event={event}/>
                       </div>
                     </li>
                   );
@@ -450,6 +472,7 @@ export function LiveRun() {
           </aside>
         </div>
       </div>
+      </details>
     </section>
   );
 }

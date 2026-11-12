@@ -1,8 +1,8 @@
 # TraderHarness
 
 <p align="center">
-  <strong>面向 LLM 交易 Agent 的抗污染回测环境——同时也是一个构建在每次运行之上的训练数据合成器。</strong><br>
-  真实 A 股数据 · 严格时点掩码 · 指纹回放 → 轨迹导出
+  <strong>把交易想法交给 Codex，在真实历史行情里验证每一次决策。</strong><br>
+  创建交易 Agent · 遮罩回测 · 逐笔复盘 · 可审计回放
 </p>
 
 <p align="center">
@@ -14,13 +14,31 @@
   Apache-2.0
 </p>
 
-LLM Agent 正在走进真实交易：研究、决策、下单，越来越多地由模型端到端完成，而不是人工编写的策略。
+TraderHarness 让 Codex 把自然语言策略变成交易 Agent，在真实 A 股历史环境里研究、下单，再解释每笔交易是否遵守策略、收益和回撤从哪里来。Codex 提供决策，TraderHarness 控制可见信息、账户和撮合，并保存可回放的证据。
 
-但"给 Agent 做回测"至今没有规范化的框架。通用模型可能认得被测的日期、公司，甚至那段历史走势本身——这种数据泄漏会悄悄让评测失效。成交口径五花八门，跑出来的结果无法复现，结论自然难以采信。
+它的研究基础是严格时点数据、日期与公司遮罩和确定性回放，用于降低未来信息和模型历史记忆带来的评测污染；运行轨迹也可导出为训练数据。
 
-TraderHarness 就是这套规范：一个抗污染的 LLM 交易 Agent 回测执行环境——同时，由于每次模型调用都被全保真记录，它也是一个把这些运行一键变成轨迹训练数据的数据合成器。
+## 从这里开始
 
-**先看证据：** [Agent 炒股如何回测？完整中文指南](https://hephaestlab.github.io/TraderHarness/zh/guides/agent-stock-backtesting/) · [零凭据体验 Masked vs Unmasked 实验](https://hephaestlab.github.io/TraderHarness/zh/masking-ab-showcase/) · [三步运行免 Key 回放](#快速开始) · [看它和 TradingAgents / StockBench / Qlib 的边界](docs/comparison.md) · [English documentation](https://hephaestlab.github.io/TraderHarness/)
+| 你想做什么 | 入口 | 需要准备什么 |
+|---|---|---|
+| 先看看成果 | [打开已录制的遮罩对照实验](https://hephaestlab.github.io/TraderHarness/zh/masking-ab-showcase/) | 浏览器即可，无需下载数据 |
+| 用自己的 Codex 设计并运行 Agent | [Codex Skill 上手指南](docs/codex-skill.md) | 仓库或独立 Skill 包、Python 3.10–3.12、Codex；回测需要完整数据 |
+| 用 CLI 或模型 API 做研究 | [快速开始](#快速开始) | Python、完整数据；录制回放无需模型 Key |
+
+在 Codex 中打开本仓库，直接发送：
+
+```text
+使用 $traderharness，检查环境和数据覆盖，用 trend-breakout 做
+2022-03-14 单日双重遮罩回测。沿用当前 Codex 模型，完成后验证 replay，
+打开结果，解释每笔交易，并指出下一步最值得验证的策略改进。
+```
+
+Codex 集成目前使用源码安装，详见指南；公开 PyPI 1.1.0 尚未包含这条工作流。首次完整数据下载需要时间。Codex 决策使用当前账户额度，无需另外配置模型 API Key；浏览器示例是已录制结果，新跑的决策和收益可能不同。
+
+工作台支持选择本机可用的 Codex 模型与推理强度，将回测和连续模拟账户交给独立后台执行。关闭 Codex 窗口后仍可继续，电脑需保持开机、联网；可在设置中管理 Windows 登录后自启和异常通知。[模型与后台说明](docs/background-execution.md)
+
+新增工作流：把规则保存为不可变策略版本，按预算执行[基线、改版与样本外比较](docs/strategy-optimization.md)，逐笔引用实际证据复盘，导出离线分享页。[连续模拟账户](docs/continuous-paper.md)保留资金、持仓和策略记忆，支持暂停与恢复；真实开市与跨交易日验收状态见说明。
 
 <p align="center"><strong>▶ TraderHarness：一个交易 Agent 的一天</strong></p>
 
@@ -36,7 +54,9 @@ https://github.com/user-attachments/assets/93be886b-525e-4aec-9ca6-69a1dd101904
 
 完整方法、A 股实例和可运行命令见[《Agent 炒股如何回测？AI / LLM 股票交易 Agent 回测指南》](docs/guides/agent-stock-backtesting.md)。
 
-## 魔鬼行情实测：21 个交易日小基准
+## 历史基准记录：21 个交易日
+
+以下保留旧版运行的原始统计，尚未按本轮更新后的行情排序、费用和[统计口径](docs/metrics.md)重新验收，不能直接与新版本实验比较。记录能重放与财务/策略判断正确是不同检查。
 
 2026 年 6 月 20 日 – 7 月 20 日，A 股经历一轮急速回撤，沪深 300 区间收益 **-9.12%**。我们在这个"魔鬼窗口"里用同一张「趋势波段」Agent 卡（日期与实体双重遮罩、种子 42、初始资金 100 万）实测了 4 个主流模型——每个模型独立跑完 21 个交易日，看不到真实日期与公司名，只能靠行情结构、公告和基本面做判断：
 
@@ -55,7 +75,7 @@ https://github.com/user-attachments/assets/93be886b-525e-4aec-9ca6-69a1dd101904
 
 TraderHarness 交给模型一个严格对齐历史时点的市场、一套研究工具和一个账户。模型可以自主检索、写分析代码、修正判断，并通过唯一受控入口下单——环境里没有实盘市场，也没有券商接口。首个生产数据集覆盖中国 A 股：五年全市场日线与 5 分钟线、公告、政策快讯、基本面、估值、分红以及沪深 300 基准。
 
-- **构造上抗污染。** 每个数据出口强制执行时点掩码，外加确定性的日期与公司匿名化——Agent 无法认出被测的时间段和股票。
+- **减少评测污染。** 数据出口执行时点掩码，并使用确定性的日期与公司匿名化，降低明确日期和实体带来的历史记忆线索；新闻语义仍可能可识别，不能保证完全匿名。
 - **公平成交。** 5 分钟行情渐进可见、分钟级撮合；每一笔成交都经过唯一路径 `TradingBus.place_order()`，按不复权的历史真实价格结算。
 - **确定性。** 预载完成后零数据 I/O——相同的可见数据与动作序列，必然得到相同的环境结果。
 
@@ -192,6 +212,8 @@ traderharness demo
 ```
 
 `traderharness demo` 使用真实市场数据回放一段已经遮罩的单日轨迹，不需要 API Key。这是对真实本机行情的**流式历史回放**，按阶段渐进披露——不是实时行情，也不会用模拟价格替代真实数据。
+
+如果已经在使用 Codex，打开本仓库后直接说“使用 `$traderharness` 帮我设计一个交易 Agent”即可。Skill 会完成环境检查、Agent Card 创建、独立执行者回测，以及收益、回撤和策略遵循度复盘。独立 Skill 包也可以安装到其他项目，无需插件或另一套模型 API Key。完整用法见 [Codex Skill 指南](docs/codex-skill.md)。行情、工具、撮合、组合和 replay 仍由 TraderHarness 控制。
 
 启动本地研究控制台：
 

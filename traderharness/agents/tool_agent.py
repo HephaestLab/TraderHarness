@@ -180,7 +180,9 @@ CONTRACT_VERSION = CURRENT_TOOL_CONTRACT_VERSION
 # Legacy version: no contract text was injected (pre-dates this feature, or a
 # manifest/replay source explicitly says the recorded prompt lacked it).
 LEGACY_CONTRACT_VERSION = "v1"
-_DECISION_RECORDING_CONTRACT_VERSIONS = frozenset({"v2", "v3", "v4", CONTRACT_VERSION})
+_DECISION_RECORDING_CONTRACT_VERSIONS = frozenset(
+    {"v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", CONTRACT_VERSION}
+)
 
 TOOL_CONTRACT_V5_PROMPT = """
 
@@ -386,6 +388,7 @@ class ToolAgent:
             max_window_iterations=card.max_window_iterations,
             require_structured_plan=card.require_structured_plan,
             require_decision_card=card.require_decision_card,
+            decision_card_profile=card.decision_card_profile,
             require_phase_completion=card.require_phase_completion,
             minimum_holding_days=card.minimum_holding_days,
             research_interval_days=card.research_interval_days,
@@ -395,6 +398,7 @@ class ToolAgent:
             max_active_memories=card.max_active_memories,
             max_daily_memories=card.max_daily_memories,
             allowed_tools=card.allowed_tools,
+            strategy_spec=card.strategy_spec,
         )
 
     def __init__(
@@ -428,7 +432,21 @@ class ToolAgent:
         committee=None,
         prompt_contract_version: str | None = None,
         compact_prompt: bool = False,
+        persistent_memory: bool = False,
+        strategy_spec: dict | None = None,
+        decision_card_profile: str = "narrative",
+        security_resolution_policy: str | None = None,
+        phase_input_policy: str | None = None,
     ) -> None:
+        from traderharness.agents.execution_policy import resolve_recording_policies
+
+        player = getattr(llm_client, "_player", None)
+        policies = resolve_recording_policies(saved_config={
+            "security_resolution_policy": security_resolution_policy,
+            "phase_input_policy": phase_input_policy,
+        }, cassette_meta=getattr(player, "execution_policy_declarations", {}) if player is not None else None)
+        self.security_resolution_policy = policies["security_resolution_policy"]
+        self.phase_input_policy = policies["phase_input_policy"]
         self.agent_id = agent_id
         self.name = name
         self.llm_client = llm_client
@@ -438,6 +456,12 @@ class ToolAgent:
         self.max_position_pct = max_position_pct
         self.require_structured_plan = require_structured_plan
         self.require_decision_card = require_decision_card
+        if decision_card_profile not in {"general", "narrative"}:
+            raise ValueError("decision_card_profile must be general or narrative")
+        self.decision_card_profile = decision_card_profile
+        from traderharness.tools.decision_evidence import strategy_rule_ids
+
+        self.strategy_rule_ids = strategy_rule_ids(strategy_spec or {})
         self.require_phase_completion = require_phase_completion
         self.minimum_holding_days = max(0, int(minimum_holding_days))
         self.research_interval_days = max(0, int(research_interval_days))
@@ -447,6 +471,7 @@ class ToolAgent:
         self.max_active_memories = max(0, int(max_active_memories))
         self.max_daily_memories = max(0, int(max_daily_memories))
         self.mask_dates = mask_dates
+        self.persistent_memory = persistent_memory
         self.allowed_tools = normalize_allowed_tools(allowed_tools)
         if self.require_phase_completion and "complete_phase" not in self.allowed_tools:
             raise ValueError("require_phase_completion=True requires complete_phase in allowed_tools")
@@ -454,6 +479,12 @@ class ToolAgent:
 
         contract_text, self.prompt_contract_version = resolve_decision_contract(llm_client, prompt_contract_version)
         prompt_template = COMPACT_SYSTEM_PROMPT_TEMPLATE if compact_prompt else SYSTEM_PROMPT_TEMPLATE
+        if self.prompt_contract_version in {"v12", "v13"}:
+            prompt_template = prompt_template.replace(
+                "6. 手续费：买入佣金0.025%（最低5元），卖出佣金0.025%+印花税0.1%",
+                "6. 手续费：买卖佣金0.025%（每笔最低5元）；卖出印花税按晨报中的当日费用计提，"
+                "佣金和税额分别四舍五入至分。",
+            )
         self._system_prompt = prompt_template.format(
             initial_cash=f"{float(initial_cash):,.0f}",
             max_position_pct=f"{max_position_pct:.0f}",
@@ -511,7 +542,14 @@ class ToolAgent:
             if not ({"get_news", "get_announcements"} & allowed):
                 self._system_prompt = re.sub(r"\n\*\*news\*\*：.*?。\n", "\n", self._system_prompt)
 
-        if self.sandbox_pre_market_only:
+        if self.sandbox_pre_market_only and self.decision_card_profile == "general":
+            self._system_prompt += (
+                "\nexecute_code is available only before market open. "
+                f"sandbox_max_calls_per_day={self.sandbox_max_calls_per_day} (0 means no additional card limit). "
+                "Analyze only visible data and freeze the strategy parameters. Register chosen candidates "
+                "with add_watchlist before the trading windows so their minute data can be revealed.\n"
+            )
+        elif self.sandbox_pre_market_only:
             sandbox_calls = max(0, self.sandbox_max_calls_per_day)
             if sandbox_calls == 1:
                 sandbox_instruction = (
@@ -539,20 +577,43 @@ class ToolAgent:
                 "不得开仓。\n"
             )
 
-        if self.require_decision_card and self.prompt_contract_version == "v3":
+        if self.require_decision_card and self.decision_card_profile == "general":
+            from traderharness.tools.decision_evidence import GENERAL_DECISION_PROMPT
+
+            self._system_prompt += GENERAL_DECISION_PROMPT
+        elif self.require_decision_card and self.prompt_contract_version == "v3":
             self._system_prompt += DECISION_CARD_EXECUTION_CONTRACT
         elif self.require_decision_card and self.prompt_contract_version in {
             "v4",
+            "v5",
+            "v6",
+            "v7",
+            "v8",
+            "v9",
+            "v10",
+            "v11",
+            "v12",
             CONTRACT_VERSION,
         }:
             self._system_prompt += CURRENT_DECISION_CARD_EXECUTION_CONTRACT
 
-        if self.prompt_contract_version == CONTRACT_VERSION:
+        if self.prompt_contract_version in {"v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", CONTRACT_VERSION}:
             self._system_prompt += TOOL_CONTRACT_V5_PROMPT
             if "execute_code" in self.allowed_tools:
                 self._system_prompt += (
                     "\nexecute_code 的 portfolio 还提供 get_gross_exposure_pct()，返回当前多头市值占净资产百分比。\n"
                 )
+
+        if strategy_spec:
+            import json
+
+            self._system_prompt += (
+                "\n## Frozen strategy_spec\n"
+                "Use these structured strategy rules for this version. They take precedence over conflicting "
+                "style/persona text. The environment's trading and hard risk constraints always apply. "
+                "Cite the relevant rule and visible evidence for decisions; do not silently tune parameters.\n"
+                + json.dumps(strategy_spec, ensure_ascii=False, sort_keys=True, allow_nan=False)
+            )
 
         self._registry = ToolRegistry(contract_version=self.prompt_contract_version)
         for tool in TOOL_DEFINITIONS:
@@ -578,8 +639,10 @@ class ToolAgent:
             max_window_iterations=max_window_iterations,
             event_bus=event_bus,
             committee=committee,
+            phase_input_policy=self.phase_input_policy,
         )
         self._loop.trajectory = self._trajectory
+        self._loop.persistent_memory = persistent_memory
 
         # 自选股（Agent 通过 add_watchlist 工具动态管理，跨天持久）
         self._watchlist_codes: set[str] = set()
@@ -590,12 +653,107 @@ class ToolAgent:
         # Paper trading may pause the normal daily loop at each market window
         # while new minute bars are appended to the in-memory market.
         self.phase_barrier = None
+        self.settlement_barrier = None
+        self.context_ready = None
 
     @property
     def trajectory(self) -> TrajectoryCollector:
         return self._trajectory
 
+    def checkpoint_identity(self) -> dict:
+        """Freeze behavior and masks without capturing credentials or client internals."""
+        identity = {
+            "schema": "tool-agent-v1",
+            "system_prompt": self._system_prompt,
+            "persistent_memory": self.persistent_memory,
+            "mask_dates": self.mask_dates,
+            "allowed_tools": self.allowed_tools,
+            "prompt_contract_version": self.prompt_contract_version,
+            "max_pre_iterations": self._loop.max_pre_iterations,
+            "max_window_iterations": self._loop.max_window_iterations,
+            "policy": {
+                name: getattr(self, name)
+                for name in (
+                    "max_positions",
+                    "max_position_pct",
+                    "require_structured_plan",
+                    "require_decision_card",
+                    "require_phase_completion",
+                    "minimum_holding_days",
+                    "research_interval_days",
+                    "sandbox_pre_market_only",
+                    "sandbox_max_calls_per_day",
+                    "watchlist_ttl_days",
+                    "max_active_memories",
+                    "max_daily_memories",
+                )
+            },
+        }
+        from traderharness.agents.execution_policy import LEGACY_POLICIES
+
+        policies = {key: getattr(self, key) for key in LEGACY_POLICIES}
+        if policies != LEGACY_POLICIES:
+            identity["execution_policies"] = policies
+        return identity
+
+    def export_state(self) -> dict:
+        from copy import deepcopy
+        from dataclasses import asdict
+
+        if self._loop.committee is not None:
+            raise ValueError("committee agents do not yet support durable state")
+        return deepcopy(
+            {
+                "schema": "tool-agent-v1",
+                "identity": self.checkpoint_identity(),
+                "memory_events": self._memory.audit_events(),
+                "watchlist_codes": self._watchlist_codes,
+                "watchlist_meta": self._watchlist_meta,
+                "position_plans": self._position_plans,
+                "trajectory": self._trajectory.export_state(),
+                "day_results": [asdict(result) for result in self.day_results],
+                "budget": vars(self._loop._budget).copy() if self._loop._budget is not None else None,
+            }
+        )
+
+    def restore_state(self, state: dict) -> None:
+        from copy import deepcopy
+
+        from traderharness.core.checkpoint import state_digest
+
+        if state.get("schema") != "tool-agent-v1" or state_digest(state["identity"]) != state_digest(
+            self.checkpoint_identity()
+        ):
+            raise ValueError("agent configuration changed since checkpoint")
+        if self._loop.committee is not None:
+            raise ValueError("committee agents do not yet support durable state")
+        if state.get("budget") is not None:
+            budget = self._loop._budget
+            if budget is None or budget._max_tokens != state["budget"]["_max_tokens"]:
+                raise ValueError("agent budget changed since checkpoint")
+            budget._used = int(state["budget"]["_used"])
+            budget._call_count = int(state["budget"]["_call_count"])
+        self._memory.restore_events(state["memory_events"])
+        self._trajectory.restore_state(state["trajectory"])
+        self._watchlist_codes = set(state["watchlist_codes"])
+        self._watchlist_meta = deepcopy(state["watchlist_meta"])
+        self._position_plans = deepcopy(state["position_plans"])
+        self.day_results = [DayResult(**deepcopy(result)) for result in state["day_results"]]
+
     async def on_day(self, bus, current_date: date) -> None:
+        async for _ in self.iter_day(bus, current_date):
+            pass
+
+    def capture_context_state(self, ctx) -> None:
+        """Synchronize environment-owned workflow state before a durable tool receipt."""
+        if "watchlist" in ctx.tool_call_cache:
+            self._watchlist_codes = set((ctx.tool_call_cache.get("watchlist") or {}).keys())
+            self._watchlist_meta = {
+                code: dict(meta) for code, meta in (ctx.tool_call_cache.get("_watchlist_meta") or {}).items()
+                if code in self._watchlist_codes
+            }
+
+    async def iter_day(self, bus, current_date: date):
         """TradingBus 模式：总线通知新交易日。
 
         数据已在回测启动时全量加载到 bus.market (MarketData)。
@@ -625,8 +783,11 @@ class ToolAgent:
             max_positions=self.max_positions,
             require_structured_plan=self.require_structured_plan,
             require_decision_card=self.require_decision_card,
+            decision_card_profile=self.decision_card_profile,
+            strategy_rule_ids=self.strategy_rule_ids,
             require_phase_completion=(
-                self.require_phase_completion and self.prompt_contract_version == CONTRACT_VERSION
+                self.require_phase_completion
+                and self.prompt_contract_version in _DECISION_RECORDING_CONTRACT_VERSIONS - {"v2", "v3", "v4"}
             ),
             minimum_holding_days=self.minimum_holding_days,
             day_index=bus._day_index,
@@ -638,7 +799,14 @@ class ToolAgent:
             max_active_memories=self.max_active_memories,
             max_daily_memories=self.max_daily_memories,
             replay_mode=getattr(self.llm_client, "_player", None) is not None,
+            legacy_replay_mode=(
+                getattr(self.llm_client, "_player", None) is not None
+                and self.prompt_contract_version not in _DECISION_RECORDING_CONTRACT_VERSIONS - {"v2", "v3", "v4"}
+                and not self.require_decision_card
+            ),
             tool_contract_version=self.prompt_contract_version,
+            security_resolution_policy=self.security_resolution_policy,
+            phase_input_policy=self.phase_input_policy,
             _bus=bus,
         )
         # Seed persisted watchlist so morning brief / tools see yesterday's set,
@@ -665,7 +833,12 @@ class ToolAgent:
 
         from traderharness.core.masking import DateMasker
 
-        ctx.date_masker = DateMasker(anchor=current_date, enabled=self.mask_dates)
+        ctx.date_masker = DateMasker(
+            anchor=current_date, enabled=self.mask_dates,
+            strict_calendar_text=self.prompt_contract_version in {"v8", "v9", "v10", "v11", "v12", "v13"},
+            mask_calendar_fragments=self.prompt_contract_version in {"v10", "v11", "v12", "v13"},
+            calendar_time_text=self.prompt_contract_version in {"v11", "v12", "v13"},
+        )
         ctx.entity_masker = getattr(bus, "_entity_masker", None)
 
         # Inject news data for tool handlers
@@ -710,19 +883,17 @@ class ToolAgent:
         self._loop.remaining_trading_days = bus._total_days - bus._day_index - 1
         self._loop.total_trading_days = bus._total_days
 
-        result = await self._loop.run_day(
+        if self.context_ready is not None:
+            self.context_ready(ctx)
+
+        async for phase, result in self._loop.iter_day(
             current_date,
             ctx,
             phase_barrier=self.phase_barrier,
-        )
-        self.day_results.append(result)
-
-        # 持久化自选股（含清空：键存在即回写，允许空集）
-        if "watchlist" in ctx.tool_call_cache:
-            watchlist_from_ctx = ctx.tool_call_cache.get("watchlist") or {}
-            self._watchlist_codes = set(watchlist_from_ctx.keys())
-            self._watchlist_meta = {
-                code: dict(meta)
-                for code, meta in (ctx.tool_call_cache.get("_watchlist_meta") or {}).items()
-                if code in self._watchlist_codes
-            }
+            settlement_barrier=self.settlement_barrier,
+        ):
+            if result is not None:
+                self.day_results.append(result)
+            # Save even an explicitly emptied watchlist at every stage boundary.
+            self.capture_context_state(ctx)
+            yield phase

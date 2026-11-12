@@ -28,6 +28,7 @@ def is_a_share_stock_code(code: str) -> bool:
             "003",
             "300",
             "301",
+            "302",
             "600",
             "601",
             "603",

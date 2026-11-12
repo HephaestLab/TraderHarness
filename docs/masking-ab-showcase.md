@@ -7,13 +7,13 @@ lang: zh-CN
 
 # Masked vs Unmasked 对照实验
 
-<div class="ab-kicker">一键查看 · 已审计实验</div>
+<div class="ab-kicker">一键查看 · 已录制审计记录</div>
 
 同一个 LLM 交易 Agent、同一份市场数据和同一套执行引擎，只改变它能否看到真实日期与公司身份。
 
 <div class="ab-notice">
   <strong>已录制实验，不是实时回测</strong>
-  <span>本页渲染一个经过预计算的小型研究工件，不需要登录、API Key 或本地数据集。</span>
+  <span>本页渲染早期版本的小型研究记录，不需要登录、API Key 或本地数据集。原有审计记录不代表已按当前行情、费用和统计规则重新验收，也不证明策略合规或有效性。</span>
 </div>
 
 <div data-masking-showcase data-artifact="../assets/masking-ab-showcase.json">

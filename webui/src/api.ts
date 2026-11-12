@@ -1,9 +1,11 @@
 import type {
   AgentCard,
+  StrategyChange,
   LLMConfig,
   LLMTestResult,
   MaskingShowcase,
   PaperSession,
+  ContinuousPaperAccount,
   ResultAnalysis,
   ResultDocument,
   ResultSummary,
@@ -29,10 +31,42 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  dataInventory: () => request<import('./dataTypes').DataInventory>('/api/data/inventory'),
+  dataCheck: (payload:import('./dataTypes').DataRange) => request<import('./dataTypes').DataCheck>('/api/data/check',{method:'POST',body:JSON.stringify(payload)}),
+  dataPlan: (payload:import('./dataTypes').DataRange) => request<import('./dataTypes').DataPlan>('/api/data/plan',{method:'POST',body:JSON.stringify(payload)}),
+  dataLatestPlan: (payload:{datasets?:string[];codes?:string[]}) => request<import('./dataTypes').DataPlan>('/api/data/latest-plan',{method:'POST',body:JSON.stringify(payload)}),
+  dataJobs: () => request<import('./dataTypes').DataJob[]>('/api/data/jobs'),
+  createDataJob: (payload:import('./dataTypes').DataRange & {request_id:string;ranges?:import('./dataTypes').DataRanges}) => request<import('./dataTypes').DataJob>('/api/data/jobs',{method:'POST',body:JSON.stringify(payload)}),
+  controlDataJob: (id:string,action:'cancel'|'retry') => request<import('./dataTypes').DataJob>(`/api/data/jobs/${encodeURIComponent(id)}/${action}`,{method:'POST'}),
+  businessCoverage: (asOf?: string) => request<import('./types').BusinessCoverageState>(`/api/data/business-coverage${asOf ? `?as_of=${encodeURIComponent(asOf)}` : ''}`),
+  checkBacktestData: (payload: { agent_ids: string[]; start_date: string; end_date: string }) => request<import('./types').BacktestDataCheck>('/api/data/preflight', { method: 'POST', body: JSON.stringify(payload) }),
+  executionModels: (refresh = false) => request<import("./types").ExecutionCatalog>(`/api/executor/models?refresh=${refresh}`),
+  executorState: () => request<import("./types").ExecutorState>("/api/executor/status"),
+  controlExecutor: (id: string, action: "pause" | "resume" | "cancel") => request<import("./types").ExecutorJob>(`/api/executor/jobs/${encodeURIComponent(id)}/${action}`, { method: "POST" }),
+  executorPower: (action: "start" | "stop") => request(`/api/executor/${action}`, { method: "POST" }),
+  executorStartup: (enabled: boolean) => request("/api/executor/startup", { method: "PUT", body: JSON.stringify({ enabled }) }),
+  executorNotifications: (enabled: boolean) => request("/api/executor/notifications/settings", { method: "PUT", body: JSON.stringify({ enabled }) }),
+  testExecutorNotification: () => request<{ delivery: { detail: string } }>("/api/executor/notifications/test", { method: "POST" }),
+  readExecutorNotice: (id: string) => request(`/api/executor/notifications/${encodeURIComponent(id)}/read`, { method: "POST" }),
+  startBackgroundRun: (payload: { agent_ids: string[]; models: Record<string, import("./types").ModelSelection>; start_date: string; end_date: string; initial_cash: number; max_decision_calls: number; max_trading_days: number; request_id: string }) => request<{ id: string; executor: import("./types").ExecutorJob }>("/api/executor/backtests", { method: "POST", body: JSON.stringify(payload) }),
   status: () => request<RuntimeStatus>("/api/status"),
   maskingShowcase: () => request<MaskingShowcase>("/api/showcase/masking-ab"),
   tools: () => request<ToolCatalogEntry[]>("/api/tools"),
   agents: () => request<AgentCard[]>("/api/agents"),
+  paperAccounts: () => request<ContinuousPaperAccount[]>("/api/paper/accounts"),
+  paperAnalysis: (id:string, date='', offset=0, revision?:number) => request<import('./types').PaperAnalysis>(`/api/paper/accounts/${encodeURIComponent(id)}/analysis?date=${encodeURIComponent(date)}&offset=${offset}${revision===undefined?'':`&revision=${revision}`}`),
+  paperReview: (id: string, section: import("./types").PaperReviewSection, offset = 0, revision?: number) =>
+    request<import("./types").PaperReviewPage>(`/api/paper/accounts/${encodeURIComponent(id)}/review?${new URLSearchParams({ section, offset: String(offset), limit: "20", ...(revision === undefined ? {} : { revision: String(revision) }) })}`),
+  createPaperAccount: (payload: { name: string; agent_id: string; initial_cash: number; max_attention_codes: number; decision_provider?: "codex" | "api"; max_decision_calls_per_day?: number; execution_mode?: "manual" | "background"; codex_model?: string; codex_reasoning_effort?: string }) =>
+    request<ContinuousPaperAccount>("/api/paper/accounts", { method: "POST", body: JSON.stringify(payload) }),
+  controlPaperAccount: (id: string, action: "pause" | "resume") =>
+    request<ContinuousPaperAccount>(`/api/paper/accounts/${encodeURIComponent(id)}/${action}`, { method: "POST" }),
+  createAgentVersion: (card: AgentCard, parentId: string, hypothesis: string) =>
+    request<{ success: boolean; card: AgentCard; changes: StrategyChange[] }>("/api/strategies/versions", {
+      method: "POST", body: JSON.stringify({ card_data: card, parent_id: parentId, hypothesis }),
+    }),
+  compareAgentVersions: (leftId: string, rightId: string) =>
+    request<{ changes: StrategyChange[] }>(`/api/strategies/compare?${new URLSearchParams({ left_id: leftId, right_id: rightId })}`),
   createAgent: (card: AgentCard) =>
     request<AgentCard>("/api/agents", {
       method: "POST",
@@ -77,6 +111,7 @@ export const api = {
   startDemo: () => request<RunState>("/api/demo", { method: "POST" }),
   runs: () => request<RunState[]>("/api/runs"),
   run: (id: string) => request<RunState>(`/api/runs/${encodeURIComponent(id)}`),
+  runActivity: (id: string, agent: string, before?: number) => request<{items: Array<Record<string, unknown> & {sequence:number;type:string}>;next_before:number|null}>(`/api/runs/${encodeURIComponent(id)}/activity?${new URLSearchParams({agent_id:agent,...(before == null ? {} : {before:String(before)})})}`),
   cancelRun: (id: string) =>
     request<RunState>(`/api/runs/${encodeURIComponent(id)}`, { method: "DELETE" }),
   startPaper: (payload: {

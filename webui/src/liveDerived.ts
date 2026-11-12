@@ -39,6 +39,7 @@ export interface RunContext {
   totalDays: number;
   agents: RunContextAgent[];
   equity: Record<string, Array<[date: string, equity: number]>>;
+  returnsPct?: Record<string, number>;
 }
 
 /** 事件流过滤分组。 */
@@ -138,6 +139,7 @@ export function buildRunContext(
   };
 
   const equity: Record<string, Array<[string, number]>> = {};
+  const returnsPct: Record<string, number> = {};
   let date: string | null = null;
   let dayIndex = -1;
   let totalDays = 0;
@@ -163,13 +165,16 @@ export function buildRunContext(
     const snapshots = event.data.equity;
     if (!snapshots || typeof snapshots !== "object") continue;
     for (const [agentId, snapshot] of Object.entries(
-      snapshots as Record<string, { equity?: unknown }>,
+      snapshots as Record<string, { equity?: unknown; return_pct?: unknown }>,
     )) {
       const value = Number(snapshot?.equity);
       if (!Number.isFinite(value) || !dateKey) continue;
       ensureAgent(agentId);
       const series = (equity[agentId] ??= []);
       pushEquityPoint(series, dateKey, value);
+      if (typeof snapshot.return_pct === "number" && Number.isFinite(snapshot.return_pct)) {
+        returnsPct[agentId] = snapshot.return_pct;
+      }
     }
   }
 
@@ -180,6 +185,7 @@ export function buildRunContext(
     totalDays,
     agents: contextAgents,
     equity,
+    returnsPct,
   };
 }
 

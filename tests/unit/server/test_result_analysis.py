@@ -152,6 +152,58 @@ def test_build_result_analysis_normalizes_research_evidence():
     assert review["evidence_status"] == "complete"
 
 
+def test_conditional_exit_links_frozen_origin_not_unrelated_later_decisions():
+    document = _document()
+    agent = document["agent_data"]["momentum"]
+    agent["trajectory"]["steps"][-1]["data"]["result"]["protective_conditional_order_id"] = "cond-1"
+    agent["conditional_orders"] = [
+        {"order_id": "cond-1", "stock_code": "000777", "comparator": "price_lt", "trigger_price": 10}
+    ]
+    agent["conditional_order_events"] = [{"order_id": "cond-1", "event_type": "triggered", "date": "2024-03-15"}]
+    agent["trades"].append(
+        {
+            "date": "2024-03-15",
+            "stock_code": "000777",
+            "action": "sell",
+            "quantity": 1000,
+            "price": 9.9,
+            "window": "midday_close_1",
+            "conditional_order_id": "cond-1",
+        }
+    )
+    agent["trajectory"]["steps"].append(
+        {
+            "date": "2024-03-15",
+            "step": 50,
+            "type": "assistant",
+            "data": {"phase": "close_window", "content": "An unrelated decision after the exit"},
+        }
+    )
+    review = build_result_analysis(document)["agents"]["momentum"]["trade_reviews"][1]
+    assert review["decision_indices"] == [1]
+    assert review["order_tool_index"] is None
+    assert review["origin_tool_index"] == 1
+    assert review["conditional_order"]["comparator"] == "price_lt"
+    assert review["conditional_events"][0]["event_type"] == "triggered"
+
+
+def test_unmatched_fill_does_not_invent_a_nearby_decision_link():
+    document = _document()
+    document["agent_data"]["momentum"]["trades"][0]["conditional_order_id"] = "missing-order"
+    review = build_result_analysis(document)["agents"]["momentum"]["trade_reviews"][0]
+    assert review["decision_indices"] == []
+    assert review["order_tool_index"] is None
+
+
+def test_metrics_v2_daily_drawdown_includes_initial_capital():
+    document = _document()
+    document["config"] = {"initial_cash": 1000000, "metrics_contract_version": 2}
+    document["agent_data"]["momentum"]["equity_curve"] = [["2024-03-14", 980000], ["2024-03-15", 990000]]
+    first = build_result_analysis(document)["agents"]["momentum"]["daily"][0]
+    assert first["drawdown_pct"] == -2.0
+    assert first["daily_return_pct"] == -2.0
+
+
 def test_build_result_analysis_aggregates_realized_pnl_by_security():
     document = _document()
     trades = document["agent_data"]["momentum"]["trades"]
@@ -341,6 +393,20 @@ def test_market_dataset_bar_source_returns_empty_for_missing_stock():
 def test_build_result_analysis_omits_comparison_for_single_agent():
     analysis = build_result_analysis(_document())
     assert analysis["comparison"] is None
+
+
+def test_build_result_analysis_keeps_codex_provenance():
+    document = _document()
+    document["config"] = {"decision_provider": "codex_host"}
+    document["codex"] = {
+        "run_id": "run-test",
+        "action_count": 12,
+        "replay_verified": True,
+    }
+
+    analysis = build_result_analysis(document)
+
+    assert analysis["codex"] == document["codex"]
 
 
 def test_build_result_analysis_ranks_multiple_agents_by_total_return():

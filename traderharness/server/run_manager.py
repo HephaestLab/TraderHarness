@@ -151,6 +151,10 @@ class RunManager:
 
     @staticmethod
     def _build_runner(request: RunRequest, run_id: str) -> BacktestRunner:
+        from traderharness.demo.fixed_rule import DEMO_AGENT_ID, build_demo_runner
+
+        if request.replay and request.agents == [DEMO_AGENT_ID]:
+            return build_demo_runner(request)
         agents = []
         for agent_id in request.agents:
             card = load_card(agent_id)
@@ -172,6 +176,16 @@ class RunManager:
             replay_path = candidate if candidate.is_file() else source_candidate
             if not replay_path.is_file():
                 raise FileNotFoundError("Bundled replay cassette is missing")
+        else:
+            from traderharness.data.coverage import DataCoverageError
+            from traderharness.data.preflight import require_backtest_data
+            from traderharness.paths import dataset_dir
+
+            try:
+                require_backtest_data(dataset_dir(), date.fromisoformat(request.start_date),
+                                      date.fromisoformat(request.end_date), agents)
+            except DataCoverageError as exc:
+                raise ValueError(str(exc)) from exc
         config = RunConfig(
             start_date=date.fromisoformat(request.start_date),
             end_date=date.fromisoformat(request.end_date),

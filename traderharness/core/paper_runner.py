@@ -6,24 +6,35 @@ import asyncio
 import logging
 import threading
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 import pandas as pd
 
 from traderharness.core.engine import BacktestEngine, EngineConfig
 from traderharness.core.live_feed import LiveFeed
+from traderharness.core.paper_execution import DECISION_STARTS, PaperExecutionPolicy
+from traderharness.data.live_minutes import (
+    aggregate_one_minute_to_five,
+    completed_five_minute_cutoff,
+    fetch_live_snapshot,
+    market_timestamp,
+    visible_live_minutes,
+)
 from traderharness.data.market_data_manager import MarketDataManager
 
 logger = logging.getLogger(__name__)
+MARKET_TIMEZONE = timezone(timedelta(hours=8))
 
 PHASE_CUTOFFS = {
     "open_1": time(9, 50),
     "open_2": time(10, 0),
     "close_1": time(14, 50),
     "close_2": time(15, 0),
+    "settlement": time(15, 0),
 }
 
 PHASE_WINDOWS = {
@@ -32,6 +43,10 @@ PHASE_WINDOWS = {
     "close_1": (time(10, 0), time(14, 50)),
     "close_2": (time(14, 50), time(15, 0)),
 }
+
+
+class PaperQuoteUnavailable(RuntimeError):  # noqa: N818 - names a recoverable quote state
+    """Pause matching while a complete current holding quote is unavailable."""
 
 
 class _AgentEventBus:
@@ -60,13 +75,7 @@ def build_market_pulse(
     names = names or {}
     if frame.empty or "datetime" not in frame.columns:
         return {"advancers": 0, "decliners": 0, "unchanged": 0, "items": []}
-    work = frame.copy()
-    work["stock_code"] = work["stock_code"].astype(str).str.zfill(6)
-    work["datetime"] = pd.to_datetime(work["datetime"], errors="coerce")
-    work = work[
-        work["stock_code"].isin({str(code).zfill(6) for code in codes})
-        & (work["datetime"] <= pd.Timestamp(cutoff).tz_localize(None))
-    ].sort_values(["stock_code", "datetime"])
+    work = visible_live_minutes(frame, cutoff, codes=codes).sort_values(["stock_code", "datetime"])
     items: list[dict[str, Any]] = []
     for code, bars in work.groupby("stock_code", sort=True):
         bars = bars.dropna(subset=["open", "close"])
@@ -79,8 +88,10 @@ def build_market_pulse(
         volumes = pd.to_numeric(bars.get("volume"), errors="coerce").fillna(0)
         baseline = float(volumes.iloc[:-1].tail(5).median()) if len(volumes) > 1 else 0.0
         volume_ratio = float(volumes.iloc[-1] / baseline) if baseline > 0 else 0.0
-        importance = "high" if abs(change_pct) >= 3 or volume_ratio >= 3 else (
-            "medium" if abs(change_pct) >= 1.5 or volume_ratio >= 1.8 else "normal"
+        importance = (
+            "high"
+            if abs(change_pct) >= 3 or volume_ratio >= 3
+            else ("medium" if abs(change_pct) >= 1.5 or volume_ratio >= 1.8 else "normal")
         )
         items.append(
             {
@@ -158,10 +169,7 @@ def select_news_broadcasts(
             if not content:
                 continue
             level = str(row.get("level") or "").upper()
-            policy = any(
-                keyword in content
-                for keyword in ("央行", "证监会", "国务院", "财政部", "发改委", "人民银行")
-            )
+            policy = any(keyword in content for keyword in ("央行", "证监会", "国务院", "财政部", "发改委", "人民银行"))
             score = 2 if level in {"A", "B", "P0", "P1", "1", "2"} or policy else 1
             importance = "high" if score == 2 else "normal"
             source_id = str(row.get("id") or f"flash:{when.isoformat()}:{content[:40]}")
@@ -186,59 +194,6 @@ def select_news_broadcasts(
     return [item for _, _, item in candidates[:max_items]]
 
 
-def aggregate_one_minute_to_five(frame: pd.DataFrame, cutoff: datetime) -> pd.DataFrame:
-    """Aggregate only completed A-share five-minute buckets through ``cutoff``."""
-    columns = [
-        "stock_code",
-        "date",
-        "datetime",
-        "open",
-        "high",
-        "low",
-        "close",
-        "volume",
-        "amount",
-    ]
-    if frame.empty:
-        return pd.DataFrame(columns=columns)
-    work = frame.copy()
-    work["datetime"] = pd.to_datetime(work["datetime"])
-    work = work[work["datetime"] <= pd.Timestamp(cutoff)]
-    if work.empty:
-        return pd.DataFrame(columns=columns)
-    minute = work["datetime"].dt.hour * 60 + work["datetime"].dt.minute
-    morning = minute.between(9 * 60 + 31, 11 * 60 + 30)
-    afternoon = minute.between(13 * 60 + 1, 15 * 60)
-    work = work[morning | afternoon].copy()
-    if work.empty:
-        return pd.DataFrame(columns=columns)
-    minute = work["datetime"].dt.hour * 60 + work["datetime"].dt.minute
-    session_start = pd.Series(9 * 60 + 30, index=work.index)
-    session_start.loc[minute >= 12 * 60] = 13 * 60
-    bucket_end = session_start + ((minute - session_start + 4) // 5) * 5
-    work["bucket_end"] = pd.to_datetime(work["datetime"].dt.date.astype(str)) + pd.to_timedelta(
-        bucket_end, unit="m"
-    )
-    completed = work[work["bucket_end"] <= pd.Timestamp(cutoff)]
-    if completed.empty:
-        return pd.DataFrame(columns=columns)
-    grouped = (
-        completed.sort_values("datetime")
-        .groupby(["stock_code", "bucket_end"], as_index=False)
-        .agg(
-            open=("open", "first"),
-            high=("high", "max"),
-            low=("low", "min"),
-            close=("close", "last"),
-            volume=("volume", "sum"),
-            amount=("amount", "sum"),
-        )
-        .rename(columns={"bucket_end": "datetime"})
-    )
-    grouped["date"] = grouped["datetime"].dt.date
-    return grouped[columns].sort_values(["stock_code", "datetime"]).reset_index(drop=True)
-
-
 @dataclass(frozen=True)
 class PaperRunConfig:
     session_id: str
@@ -250,6 +205,7 @@ class PaperRunConfig:
     max_attention_codes: int = 8
     dataset_root: Path | None = None
     artifact_root: Path | None = None
+    quote_timeout_seconds: float = 20.0
 
 
 class PaperSnapshotProvider:
@@ -258,9 +214,7 @@ class PaperSnapshotProvider:
     def __init__(self, root: Path) -> None:
         self.manager = MarketDataManager(root)
 
-    async def load_market_snapshot(
-        self, start: date, end: date
-    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+    async def load_market_snapshot(self, start: date, end: date) -> tuple[pd.DataFrame, pd.DataFrame]:
         daily = await asyncio.to_thread(
             self.manager.load_daily,
             start_date=start,
@@ -269,10 +223,27 @@ class PaperSnapshotProvider:
         return daily, pd.DataFrame()
 
 
+class _ExecutionEpochAccountDay:
+    """Restore the prior exact identity before applying a pinned future epoch."""
+
+    def __init__(self, account_day, after_restore):
+        self._account_day = account_day
+        self._after_restore = after_restore
+
+    def __getattr__(self, name):
+        return getattr(self._account_day, name)
+
+    def attach(self, agent, bus):
+        self._account_day.attach(agent, bus)
+        self._after_restore(agent)
+
+
 class PaperTradingRunner:
     """Run one selected ToolAgent through a live or accelerated market day."""
 
-    def __init__(self, config: PaperRunConfig, quote_provider: Any | None = None) -> None:
+    def __init__(
+        self, config: PaperRunConfig, quote_provider: Any | None = None, *, account_day=None, client_factory=None
+    ) -> None:
         from traderharness.paths import dataset_dir
 
         self.config = config
@@ -283,6 +254,8 @@ class PaperTradingRunner:
         self._error: Exception | None = None
         self._result = None
         self._quote_provider = quote_provider
+        self._quote_fetch_task: asyncio.Task | None = None
+        self._quote_fetch_codes: tuple[str, ...] = ()
         self._raw_minutes = pd.DataFrame()
         self._historical_five = pd.DataFrame()
         self._last_contexts: dict[str, Any] = {}
@@ -292,7 +265,23 @@ class PaperTradingRunner:
         self._seen_news: set[str] = set()
         self._raw_live_news = pd.DataFrame()
         self._news_provider = None
+        self._news_fetch_task: asyncio.Task | None = None
         self._last_news_poll: datetime | None = None
+        self._unavailable_codes: set[str] = set()
+        self._quote_health: dict[str, Any] = {}
+        self._market_times: dict[str, datetime] = {}
+        self._quote_health_by_agent: dict[str, dict[str, Any]] = {}
+        self._execution_policy = PaperExecutionPolicy()
+        self._agent_loops: dict[str, Any] = {}
+        self._context_errors: dict[str, Exception] = {}
+        self._news_sources: dict[str, Any] = {}
+        self._account_day = account_day
+        self._client_factory = client_factory
+        self._operation_lock = asyncio.Lock()
+        self._fatal_error: Exception | None = None
+        self._execution_epoch = None
+        self._execution_epoch_resolved = False
+        self._restore_epoch = None
 
     @property
     def running(self) -> bool:
@@ -319,6 +308,12 @@ class PaperTradingRunner:
     def stop(self) -> None:
         self._cancel.set()
 
+    def _should_stop(self) -> bool:
+        self.feed.check_health()
+        if self._fatal_error is not None:
+            raise self._fatal_error
+        return self._cancel.is_set()
+
     def _run(self) -> None:
         try:
             self._result = asyncio.run(self._async_run())
@@ -335,7 +330,8 @@ class PaperTradingRunner:
             else:
                 self._error = exc
                 logger.exception("Paper session %s failed", self.config.session_id)
-                self.feed.push("error", message=str(exc), paper=True)
+                if not self.feed.done:
+                    self.feed.push("error", message=str(exc), paper=True)
         finally:
             if not self.feed.done:
                 self.feed.push(
@@ -353,7 +349,9 @@ class PaperTradingRunner:
                 initial_cash=Decimal(str(self.config.initial_cash)),
                 dataset_dir=str(self.dataset_root),
                 mask_entities=False,
-                cancel_check=self._cancel.is_set,
+                cancel_check=self._should_stop,
+                phase_schedule=True,
+                paper_account=self._account_for_engine(),
             ),
             data_provider=provider,
             event_bus=self.feed.event_bus,
@@ -365,11 +363,17 @@ class PaperTradingRunner:
             session_date=self.config.session_date,
             mode=self.config.mode,
         )
-        result = await engine.run(
-            agents=agents,
-            start_date=self.config.session_date,
-            end_date=self.config.session_date,
-        )
+        collector = asyncio.create_task(self._collect_background()) if self.config.mode == "live" else None
+        try:
+            result = await engine.run(
+                agents=agents,
+                start_date=self.config.session_date,
+                end_date=self.config.session_date,
+            )
+        finally:
+            if collector is not None:
+                collector.cancel()
+                await asyncio.gather(collector, return_exceptions=True)
         for agent_id, ctx in self._last_contexts.items():
             self._emit_snapshot(agent_id, ctx, "complete")
         return result
@@ -379,23 +383,21 @@ class PaperTradingRunner:
         from traderharness.agents.tool_agent import ToolAgent
         from traderharness.config.llm_settings import resolve_llm_credentials
 
+        self._resolve_execution_epoch()
+        restore_policies = self._restore_epoch["policies"] if self._restore_epoch else {}
         built = []
         live_file = (
-            str(Path(self.config.artifact_root) / "trajectory.jsonl")
-            if self.config.artifact_root is not None
-            else None
+            str(Path(self.config.artifact_root) / "trajectory.jsonl") if self.config.artifact_root is not None else None
         )
         for index, cfg in enumerate(self.config.agents):
             agent_id = cfg.get("id", f"paper-agent-{index + 1}")
             agent_name = cfg.get("name", f"Paper Agent {index + 1}")
             model = cfg.get("model") or "deepseek-chat"
-            api_key, base_url = resolve_llm_credentials(model)
-            client = LLMClient(
-                model=model,
-                api_key=api_key,
-                base_url=base_url,
-                cache_enabled=False,
-            )
+            if self._client_factory is not None:
+                client = self._client_factory(cfg)
+            else:
+                api_key, base_url = resolve_llm_credentials(model)
+                client = LLMClient(model=model, api_key=api_key, base_url=base_url, cache_enabled=False)
             agent = ToolAgent(
                 agent_id=agent_id,
                 name=agent_name,
@@ -408,6 +410,7 @@ class PaperTradingRunner:
                 max_window_iterations=cfg.get("max_window_iterations", 3),
                 require_structured_plan=cfg.get("require_structured_plan", False),
                 require_decision_card=cfg.get("require_decision_card", False),
+                decision_card_profile=cfg.get("decision_card_profile", "narrative"),
                 require_phase_completion=cfg.get("require_phase_completion", False),
                 minimum_holding_days=cfg.get("minimum_holding_days", 0),
                 research_interval_days=cfg.get("research_interval_days", 0),
@@ -423,13 +426,166 @@ class PaperTradingRunner:
                     agent_name=agent_name,
                 ),
                 mask_dates=False,
+                persistent_memory=True,
+                strategy_spec=cfg.get("strategy_spec"),
                 live_file=live_file,
                 live_file_reset=index == 0,
+                **restore_policies,
             )
             agent.phase_barrier = self._barrier_for(agent.agent_id, agent.name)
-            agent._loop.cancel_check = self._cancel.is_set
+            if self.config.mode == "live":
+                live_contract = (
+                    "\n## Live paper account clock\n"
+                    "This is a simulated account using delayed completed five-minute quotes. "
+                    "Manual decisions run during 09:35–09:50, 09:55–10:00, 14:35–14:50 and 14:55–15:00 China time. "
+                    "A submitted order uses the latest complete quote available at actual submission time. "
+                    "Expired windows and stale quotes are rejected; no historical price is backfilled. "
+                    "Environment-owned conditional orders continue between decisions while this process runs. "
+                    "Overnight positions and protective plans remain active; "
+                    "do not liquidate just because a daily session ends.\n"
+                )
+                agent._system_prompt += live_contract
+                agent._loop.system_prompt = agent._system_prompt
+            agent._paper_base_system_prompt = agent._system_prompt
+            self._apply_execution_epoch(agent, self._restore_epoch)
+            agent.settlement_barrier = agent.phase_barrier
+            agent.context_ready = self._register_context
+            agent._loop.cancel_check = self._should_stop
+            self._agent_loops[agent.agent_id] = agent._loop
             built.append(agent)
         return built
+
+    def _resolve_execution_epoch(self):
+        if not self._execution_epoch_resolved:
+            if getattr(self._account_day, "owner", None) is not None and self.config.mode == "live":
+                from traderharness.core.paper_execution_epoch import PaperExecutionEpochStore
+
+                owner = self._account_day.owner
+                epochs = PaperExecutionEpochStore(owner.store, owner.account_id)
+                self._execution_epoch = epochs.bind_session(
+                    self.config.session_date
+                )
+                if self._execution_epoch is not None:
+                    self._restore_epoch = epochs.restore_session_pin()
+            self._execution_epoch_resolved = True
+        return self._execution_epoch
+
+    def _account_for_engine(self):
+        if self._execution_epoch is None:
+            return self._account_day
+        return _ExecutionEpochAccountDay(
+            self._account_day, lambda agent: self._apply_execution_epoch(agent, self._execution_epoch)
+        )
+
+    @staticmethod
+    def _apply_execution_epoch(agent, epoch):
+        from traderharness.core.paper_execution_epoch import DEFAULT_POLICIES
+
+        policies = epoch["policies"] if epoch is not None else DEFAULT_POLICIES
+        agent.security_resolution_policy = policies["security_resolution_policy"]
+        agent.phase_input_policy = policies["phase_input_policy"]
+        agent._loop.phase_input_policy = policies["phase_input_policy"]
+        prompt = agent._paper_base_system_prompt
+        if epoch is not None:
+            # Common AgentLoop input, visible to gateway and recording alike.
+            prompt += (
+                "\n## Paper execution policy epoch\n"
+                f"Epoch {epoch['epoch_id']} (SHA256 {epoch['epoch_sha256']}) applies from this session. "
+                f"Security resolution: {policies['security_resolution_policy']}; "
+                f"phase input: {policies['phase_input_policy']}. "
+                "The frozen strategy, model, daily decision budget, portfolio and trading constraints remain in force. "
+                "Environment market scope is read-only context and is not a user watchlist edit.\n"
+            )
+        agent._system_prompt = prompt
+        agent._loop.system_prompt = prompt
+
+    def _register_context(self, ctx) -> None:
+        first_registration = ctx.agent_id not in self._last_contexts
+        self._last_contexts[ctx.agent_id] = ctx
+        if self._account_day is not None and first_registration:
+            self._account_day.bind_context(ctx)
+        if self._execution_epoch is not None:
+            ctx.execution_epoch_id = self._execution_epoch["epoch_id"]
+            ctx.execution_epoch_sha256 = self._execution_epoch["epoch_sha256"]
+            ctx.security_resolution_policy = self._execution_epoch["policies"]["security_resolution_policy"]
+            ctx.phase_input_policy = self._execution_epoch["policies"]["phase_input_policy"]
+        if self.config.mode == "live" or self._account_day is not None:
+            ctx.tool_executor = self._execute_live_tool
+        if self.config.mode == "live":
+            from traderharness.core.paper_execution import DECISION_ENDS
+
+            ctx.tool_call_cache["_paper_conditions_managed"] = True
+            ctx._bus._paper_execution = self._execution_policy
+            ctx.decision_deadline = lambda: datetime.combine(
+                self.config.session_date,
+                DECISION_ENDS.get(getattr(ctx, "_current_sub_window", None), time(9, 30)),
+                MARKET_TIMEZONE,
+            ).timestamp()
+            ctx.phase_expired = lambda: self._execution_policy.expired(
+                self.config.session_date, getattr(ctx, "_current_sub_window", "pre_market")
+            )
+            ctx.before_tool = self._before_live_tool
+
+    async def _execute_live_tool(self, name, arguments, ctx, execute):
+        async with self._operation_lock:
+            if self._should_stop():
+                raise RuntimeError("模拟账户已暂停")
+            if ctx.agent_id in self._context_errors:
+                raise self._context_errors[ctx.agent_id]
+            with self.feed.defer_events() as pending:
+                result = await execute()
+                if self._account_day is not None:
+                    try:
+                        receipt = self._account_day.save(
+                            operation={
+                                "tool": name,
+                                "arguments": arguments,
+                                "result": result,
+                                "tool_call_id": getattr(ctx, "tool_call_id", None),
+                            },
+                            events=pending.events,
+                        )
+                    except Exception as exc:
+                        self._fatal_error = exc
+                        raise
+                    result = {**result, "account_revision": receipt["revision"]}
+                    for index, event in enumerate(pending.events):
+                        event["data"]["account_event_id"] = f"{receipt['revision']}:{index}"
+                pending.commit()
+            self._emit_snapshot(ctx.agent_id, ctx, getattr(ctx, "_current_sub_window", ctx.current_phase))
+            return result
+
+    async def _collect_background(self):
+        # Model requests may take minutes. Only the environment collector runs
+        # alongside them; all frame reads/mutations and tools share one lock.
+        while True:
+            await asyncio.sleep(max(1, self.config.poll_seconds))
+            try:
+                if self._should_stop():
+                    return
+                now = self._execution_policy.now()
+                if self._market_is_collecting(now):
+                    await self._collect_accounts(now)
+            except Exception as exc:
+                self._fatal_error = exc
+                return
+
+    async def _before_live_tool(self, name, arguments, ctx) -> None:
+        if name in {"finish_day", "complete_phase"} or ctx.current_phase == "pre_market":
+            return
+        if self._should_stop():
+            raise RuntimeError("模拟盘已取消")
+        if ctx.phase_expired():
+            # The sole matching boundary rejects orders; completion remains possible.
+            return
+        now = self._execution_policy.now()
+        await self._refresh_quotes(ctx.agent_id, ctx, now)
+        self._publish_market(ctx, now)
+        self._scan_conditions(ctx)
+        await self._emit_news(ctx.agent_id, "", ctx, getattr(ctx, "_current_sub_window", "collecting"), now)
+        from traderharness.agents.window_context import refresh_trading_window
+
+        refresh_trading_window(ctx, window="open" if ctx.current_phase == "open_window" else "close")
 
     def _barrier_for(self, agent_id: str, agent_name: str):
         async def barrier(phase: str, ctx) -> None:
@@ -438,10 +594,13 @@ class PaperTradingRunner:
         return barrier
 
     async def _phase_barrier(self, agent_id: str, agent_name: str, phase: str, ctx) -> None:
-        if self._cancel.is_set():
+        if self._should_stop():
             raise RuntimeError("模拟盘已取消")
-        self._last_contexts[agent_id] = ctx
-        cutoff = datetime.combine(self.config.session_date, PHASE_CUTOFFS[phase]).astimezone()
+        self._register_context(ctx)
+        if agent_id in self._context_errors:
+            raise self._context_errors[agent_id]
+        clocks = DECISION_STARTS if self.config.mode == "live" else PHASE_CUTOFFS
+        cutoff = datetime.combine(self.config.session_date, clocks.get(phase, PHASE_CUTOFFS[phase]), MARKET_TIMEZONE)
         self.feed.push(
             "paper_clock",
             agent_id=agent_id,
@@ -453,13 +612,24 @@ class PaperTradingRunner:
             mode=self.config.mode,
         )
         if self.config.mode == "live":
+            if phase != "settlement" and self._execution_policy.expired(self.config.session_date, phase):
+                self.feed.push("paper_clock", agent_id=agent_id, phase=phase, state="window_expired")
+                return
             await self._collect_until(agent_id, agent_name, ctx, cutoff)
+            cutoff = self._execution_policy.now()
         else:
-            await self._refresh_quotes(agent_id, ctx, cutoff)
-        self._publish_market(ctx, cutoff)
-        self._emit_market_pulse(agent_id, agent_name, ctx, cutoff)
-        await self._emit_news(agent_id, agent_name, ctx, phase, cutoff)
-        self._emit_snapshot(agent_id, ctx, phase)
+            async with self._operation_lock:
+                await self._refresh_quotes(agent_id, ctx, cutoff)
+        async with self._operation_lock:
+            self._publish_market(ctx, cutoff)
+            with self.feed.defer_events() as pending:
+                self._scan_conditions(ctx)
+                if self._account_day is not None:
+                    self._account_day.save(operation={"type": "phase_ready", "phase": phase}, events=pending.events)
+                pending.commit()
+            self._emit_market_pulse(agent_id, agent_name, ctx, cutoff)
+            await self._emit_news(agent_id, agent_name, ctx, phase, cutoff)
+            self._emit_snapshot(agent_id, ctx, phase)
 
     async def _collect_until(
         self,
@@ -470,38 +640,85 @@ class PaperTradingRunner:
     ) -> None:
         last_poll: datetime | None = None
         while True:
-            if self._cancel.is_set():
+            if self._should_stop():
                 raise RuntimeError("模拟盘已取消")
-            now = datetime.now().astimezone()
+            now = self._execution_policy.now()
             if now >= cutoff:
-                await self._refresh_quotes(agent_id, ctx, cutoff)
+                await self._refresh_until_ready(agent_id, ctx)
                 return
-            market_open = datetime.combine(self.config.session_date, time(9, 30)).astimezone()
+            market_open = datetime.combine(self.config.session_date, time(9, 30), MARKET_TIMEZONE)
             if now >= market_open and self._market_is_collecting(now):
                 if last_poll is None or (now - last_poll).total_seconds() >= self.config.poll_seconds:
-                    await self._refresh_quotes(agent_id, ctx, now)
-                    self._publish_market(ctx, now)
-                    self._emit_market_pulse(agent_id, agent_name, ctx, now)
-                    await self._emit_news(agent_id, agent_name, ctx, "collecting", now)
-                    self._emit_snapshot(agent_id, ctx, "collecting")
+                    await self._collect_accounts(now)
                     last_poll = now
             remaining = max(0.1, min(1.0, (cutoff - now).total_seconds()))
             await asyncio.sleep(remaining)
 
+    async def _refresh_until_ready(self, agent_id, ctx) -> None:
+        # Providers publish a completed bar shortly after its clock boundary.
+        # Keep matching disabled during that delay; never synthesize a close.
+        deadline = monotonic() + 90
+        while True:
+            if self._should_stop():
+                raise RuntimeError("模拟盘已取消")
+            try:
+                async with self._operation_lock:
+                    await self._refresh_quotes(agent_id, ctx, self._execution_policy.now())
+                return
+            except PaperQuoteUnavailable:
+                if monotonic() >= deadline:
+                    raise
+                self.feed.push(
+                    "paper_clock", agent_id=agent_id, state="quotes_delayed", message="等待完整报价，暂不撮合"
+                )
+                await asyncio.sleep(min(2, max(0, deadline - monotonic())))
+
+    def _scan_conditions(self, ctx) -> None:
+        loop = self._agent_loops.get(ctx.agent_id)
+        if self.config.mode == "live" and loop is not None:
+            loop._process_conditional_orders(ctx, "paper")
+
+    async def _collect_accounts(self, now) -> None:
+        # No on_day tasks run concurrently. While waiting for a window, keep
+        # every registered account's quotes and environment-owned orders moving.
+        for agent_id, ctx in list(self._last_contexts.items()):
+            if agent_id in self._context_errors:
+                continue
+            try:
+                async with self._operation_lock:
+                    await self._refresh_quotes(agent_id, ctx, now)
+                    self._publish_market(ctx, now)
+                    with self.feed.defer_events() as pending:
+                        from traderharness.core.checkpoint import state_digest
+
+                        before = state_digest(ctx._bus.export_state()) if self._account_day else None
+                        self._scan_conditions(ctx)
+                        if self._account_day and before != state_digest(ctx._bus.export_state()):
+                            self._account_day.save(operation={"type": "conditional_scan"}, events=pending.events)
+                        pending.commit()
+                    self._emit_market_pulse(agent_id, "", ctx, now)
+                    await self._emit_news(agent_id, "", ctx, "collecting", now)
+                    self._emit_snapshot(agent_id, ctx, "collecting")
+            except PaperQuoteUnavailable as exc:
+                self.feed.push("paper_clock", agent_id=agent_id, state="quotes_delayed", message=str(exc))
+            except Exception as exc:
+                self._context_errors[agent_id] = exc
+                self.feed.push("error", agent_id=agent_id, message=str(exc), paper=True)
+
     @staticmethod
     def _market_is_collecting(now: datetime) -> bool:
-        clock = now.time()
+        clock = market_timestamp(now).time()
         return time(9, 30) <= clock <= time(11, 30) or time(13, 0) <= clock <= time(15, 0)
 
     def _attention_codes(self, ctx) -> list[str]:
         watchlist = ctx.tool_call_cache.get("watchlist", {}) or {}
-        codes = set(watchlist) | set(ctx.portfolio.positions)
+        required = set(ctx.portfolio.positions)
         bus = ctx._bus
         if bus is not None and hasattr(bus, "list_conditional_orders"):
-            codes.update(
-                order["stock_code"]
-                for order in bus.list_conditional_orders(status="active")
-            )
+            required.update(order["stock_code"] for order in bus.list_conditional_orders(status="active"))
+        if len(required) > self.config.max_attention_codes:
+            raise RuntimeError("关注池容量不足以覆盖全部持仓与活动条件单，请提高容量或减少活动条件单")
+        codes = required | set(watchlist)
         if not codes:
             candidates: list[tuple[float, str]] = []
             for code, frame in ctx.preloaded_daily.items():
@@ -512,24 +729,46 @@ class PaperTradingRunner:
                 activity = float(row.get("amount", row.get("volume", 0)) or 0)
                 candidates.append((activity, code))
             codes.update(code for _, code in sorted(candidates, reverse=True)[:4])
-        return sorted(codes)[: self.config.max_attention_codes]
+        remaining = self.config.max_attention_codes - len(required)
+        return sorted(required | set(sorted(codes - required)[:remaining]))
+
+    async def _fetch_live_quotes(self, codes, cutoff):
+        """Bound waiting without cancelling and duplicating an in-flight HTTP job."""
+        timeout = max(0.001, float(self.config.quote_timeout_seconds))
+        task = self._quote_fetch_task
+        if task is not None and not task.done():
+            raise PaperQuoteUnavailable("行情请求超时，前次请求仍在结束；不会重复并发请求")
+        if task is not None and self._quote_fetch_codes != tuple(codes):
+            # Observe any eventual exception, but don't use another attention set.
+            try:
+                task.result()
+            except Exception:
+                pass
+            task = None
+        if task is None:
+            task = asyncio.create_task(asyncio.to_thread(
+                fetch_live_snapshot, self._quote_provider, codes, self.config.session_date,
+                cutoff=cutoff, deadline=monotonic() + timeout,
+            ))
+            self._quote_fetch_task = task
+            self._quote_fetch_codes = tuple(codes)
+            task.add_done_callback(lambda completed: None if completed.cancelled() else completed.exception())
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        except TimeoutError as exc:
+            raise PaperQuoteUnavailable("行情请求超时，暂不撮合；后台请求受供应商截止时间约束") from exc
+        finally:
+            if task.done():
+                self._quote_fetch_task = None
 
     async def _refresh_quotes(self, agent_id: str, ctx, cutoff: datetime) -> None:
         codes = self._attention_codes(ctx)
         if not codes:
             raise RuntimeError("模拟盘关注池为空，无法取得可撮合行情")
-        if self._quote_provider is not None:
-            frame = await asyncio.to_thread(
-                self._quote_provider.fetch_latest,
-                codes,
-                self.config.session_date,
-            )
-            provider_name = type(self._quote_provider).__name__
-            self._last_source = str(
-                getattr(self._quote_provider, "last_provider", None)
-                or ("eastmoney_1m" if provider_name == "Eastmoney1MinProvider" else provider_name)
-            )
-        elif self.config.mode == "live":
+        market_cutoff = market_timestamp(cutoff)
+        if market_cutoff.date() != self.config.session_date:
+            raise PaperQuoteUnavailable("行情时间不属于本次模拟交易日，不能使用陈旧交易窗口")
+        if self._quote_provider is None and self.config.mode == "live":
             from traderharness.data.update_providers import (
                 CascadingLiveMinuteProvider,
                 Eastmoney1MinProvider,
@@ -537,37 +776,76 @@ class PaperTradingRunner:
             )
 
             self._quote_provider = CascadingLiveMinuteProvider(
-                Eastmoney1MinProvider(workers=2, max_attempts=2, max_passes=1),
-                Sina1MinProvider(workers=2),
+                Eastmoney1MinProvider(workers=2, timeout=8, max_attempts=2, max_passes=1),
+                Sina1MinProvider(workers=2, timeout=8, max_attempts=2),
             )
-            frame = await asyncio.to_thread(
-                self._quote_provider.fetch_latest,
-                codes,
-                self.config.session_date,
-            )
-            self._last_source = self._quote_provider.last_provider
+        fetch_error = None
+        if self._quote_provider is not None:
+            try:
+                frame = await self._fetch_live_quotes(codes, cutoff)
+            except Exception as exc:  # A temporary supplier failure is not an account failure.
+                fetch_error = f"{type(exc).__name__}: {exc}"
+                frame = pd.DataFrame()
+            provider_name = type(self._quote_provider).__name__
+            self._last_source = str(getattr(self._quote_provider, "last_provider", None)
+                                    or ("eastmoney_1m" if provider_name == "Eastmoney1MinProvider" else provider_name))
         else:
             frame = await self._accelerated_snapshot(codes)
+        # Providers can return a whole day, delayed bars, or even the wrong day.
+        # A symbol alone is not evidence that a current executable quote exists.
+        visible = visible_live_minutes(frame, market_cutoff, codes=codes,
+                                       source=self._last_source if "source" not in frame else None)
         if self._last_source != "canonical_5m":
-            self._raw_minutes = self._merge_minutes(self._raw_minutes, frame)
-        returned = set(frame.get("stock_code", pd.Series(dtype=str)).astype(str))
+            self._raw_minutes = self._merge_minutes(self._raw_minutes, visible)
+            visible = visible_live_minutes(self._raw_minutes, market_cutoff, codes=codes)
+        returned = set(visible.get("stock_code", pd.Series(dtype=str)).astype(str))
+        latest = visible.groupby("stock_code")["datetime"].max().to_dict() if returned else {}
+        completed_cutoff = completed_five_minute_cutoff(market_cutoff)
+        stale = {code for code, timestamp in latest.items() if timestamp < completed_cutoff}
+        returned -= stale
+        incomplete = set()
+        sources_by_code = {}
+        if self._last_source != "canonical_5m":
+            complete = aggregate_one_minute_to_five(self._raw_minutes, market_cutoff)
+            complete = complete[complete["datetime"] == completed_cutoff]
+            incomplete = returned - set(complete["stock_code"].astype(str))
+            returned -= incomplete
+            if not complete.empty:
+                sources_by_code = dict(zip(complete["stock_code"], complete["source"], strict=False))
+                self._last_source = "+".join(sorted(set(sources_by_code.values())))
         self._last_missing = sorted(set(codes) - returned)
         self._last_missing_by_agent[agent_id] = self._last_missing
-        held_missing = self._last_missing and set(self._last_missing) & set(ctx.portfolio.positions)
-        if held_missing:
-            raise RuntimeError(
-                "持仓的一分钟行情缺失，已停止撮合以避免使用陈旧价格: "
-                + ", ".join(sorted(held_missing))
+        self._unavailable_codes.difference_update(codes)
+        self._unavailable_codes.update(self._last_missing)
+        self._market_times[agent_id] = market_cutoff.replace(tzinfo=MARKET_TIMEZONE)
+        if getattr(ctx, "phase_input_policy", "recorded_messages_v1") == "phase_visible_context_v2":
+            # These are the actual environment-authorized request codes. They
+            # remain separate from the Agent's explicitly managed watchlist.
+            ctx.phase_market_scope_codes = list(codes)
+            has_conditions = (ctx._bus is not None and hasattr(ctx._bus, "list_conditional_orders")
+                              and bool(ctx._bus.list_conditional_orders(status="active")))
+            has_attention = bool(ctx.portfolio.positions or ctx.tool_call_cache.get("watchlist") or has_conditions)
+            ctx.phase_market_scope_reason = (
+                "account_attention_pool" if has_attention else "environment_liquidity_fallback"
             )
+            ctx.phase_market_as_of = market_cutoff.replace(tzinfo=MARKET_TIMEZONE)
+        for code in self._last_missing:
+            if ctx._bus is not None and hasattr(ctx._bus, "market"):
+                ctx._bus.market.load_5min(code, pd.DataFrame())
         gate = getattr(self._quote_provider, "request_gate", None)
         provider_metrics = getattr(self._quote_provider, "metrics", None)
-        self.feed.push(
-            "paper_quote",
+        self._quote_health = dict(
             agent_id=agent_id,
             phase=getattr(ctx, "_current_sub_window", "pre_market"),
             source=self._last_source,
+            sources_by_code=sources_by_code,
+            fetch_error=fetch_error,
             attention_codes=codes,
             missing_codes=self._last_missing,
+            stale_codes=sorted(stale),
+            incomplete_codes=sorted(incomplete),
+            latest_bar_at={code: timestamp.isoformat() for code, timestamp in latest.items()},
+            received_at=datetime.now(MARKET_TIMEZONE).isoformat(),
             one_minute_bars=len(self._raw_minutes),
             fetched_rows=len(frame),
             request_metrics=(
@@ -575,8 +853,15 @@ class PaperTradingRunner:
                 if isinstance(provider_metrics, dict)
                 else (dict(gate.stats) if gate is not None else {})
             ),
-            as_of=cutoff.isoformat(),
+            as_of=market_cutoff.replace(tzinfo=MARKET_TIMEZONE).isoformat(),
         )
+        self._quote_health_by_agent[agent_id] = dict(self._quote_health)
+        self.feed.push("paper_quote", **self._quote_health)
+        held_missing = set(self._last_missing) & set(ctx.portfolio.positions)
+        if held_missing and completed_cutoff.time() >= time(9, 35):
+            raise PaperQuoteUnavailable(
+                "持仓行情缺失或过期，已停止撮合以避免使用陈旧价格: " + ", ".join(sorted(held_missing))
+            )
 
     def _emit_market_pulse(
         self,
@@ -586,7 +871,8 @@ class PaperTradingRunner:
         cutoff: datetime,
     ) -> None:
         codes = self._attention_codes(ctx)
-        source = self._historical_five if self._last_source == "canonical_5m" else self._raw_minutes
+        source = (self._historical_five if self._last_source == "canonical_5m"
+                  else aggregate_one_minute_to_five(self._raw_minutes, cutoff))
         try:
             from traderharness.data.stock_registry_loader import get_stock_registry
 
@@ -596,7 +882,7 @@ class PaperTradingRunner:
             names = {code: code for code in codes}
         pulse = build_market_pulse(
             source,
-            cutoff=cutoff.replace(tzinfo=None),
+            cutoff=market_timestamp(cutoff),
             codes=codes,
             names=names,
         )
@@ -612,6 +898,26 @@ class PaperTradingRunner:
             **pulse,
         )
 
+    async def _fetch_live_news(self, window_end):
+        """News failure may degrade evidence, but must not block quote matching."""
+        task = self._news_fetch_task
+        if task is not None and not task.done():
+            return pd.DataFrame()
+        timeout = max(0.001, min(5.0, float(self.config.quote_timeout_seconds)))
+        if task is None:
+            task = asyncio.create_task(asyncio.to_thread(
+                fetch_live_snapshot, self._news_provider,
+                datetime.combine(self.config.session_date - timedelta(days=3), time.min), window_end,
+                cutoff=window_end, deadline=monotonic() + timeout,
+            ))
+            self._news_fetch_task = task
+            task.add_done_callback(lambda completed: None if completed.cancelled() else completed.exception())
+        try:
+            return await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
+        finally:
+            if task.done():
+                self._news_fetch_task = None
+
     async def _emit_news(
         self,
         agent_id: str,
@@ -622,27 +928,27 @@ class PaperTradingRunner:
     ) -> None:
         start_clock = PHASE_WINDOWS.get(phase, (time(9, 30), cutoff.time()))[0]
         window_start = datetime.combine(self.config.session_date, start_clock)
-        window_end = cutoff.replace(tzinfo=None)
+        window_end = market_timestamp(cutoff).to_pydatetime()
+        # The pre-market decision happens before 09:30. Its research window
+        # includes already-public overnight news, never a future market open.
+        if phase == 'pre_market':
+            window_start = datetime.combine(self.config.session_date - timedelta(days=3), time.min)
         manager = getattr(ctx._bus, "_news_manager", None)
         if manager is None:
             return
+        manager = self._news_sources.setdefault(agent_id, manager)
         news = manager.news
         if self.config.mode == "live":
-            now = datetime.now().astimezone()
+            now = datetime.now(MARKET_TIMEZONE)
             should_poll = (
-                self._last_news_poll is None
-                or (now - self._last_news_poll).total_seconds() >= self.config.poll_seconds
+                self._last_news_poll is None or (now - self._last_news_poll).total_seconds() >= self.config.poll_seconds
             )
             if should_poll:
                 from traderharness.data.update_providers import ClsNewsProvider
 
                 self._news_provider = self._news_provider or ClsNewsProvider()
                 try:
-                    latest = await asyncio.to_thread(
-                        self._news_provider.fetch_latest,
-                        window_start,
-                        window_end,
-                    )
+                    latest = await self._fetch_live_news(window_end)
                 except Exception as exc:  # noqa: BLE001 - local point-in-time cache remains available
                     logger.warning("Live flash refresh failed; retaining local news cache: %s", exc)
                 else:
@@ -653,6 +959,26 @@ class PaperTradingRunner:
                 self._last_news_poll = now
             if not self._raw_live_news.empty:
                 news = pd.concat([news, self._raw_live_news], ignore_index=True)
+            from copy import copy
+
+            visible_manager = copy(manager)
+            if not news.empty:
+                news = news.copy()
+                news["display_time"] = pd.to_datetime(news["display_time"], errors="coerce")
+                if news["display_time"].dt.tz is not None:
+                    news["display_time"] = news["display_time"].dt.tz_convert(MARKET_TIMEZONE).dt.tz_localize(None)
+                news = news[news["display_time"] <= window_end]
+                if "id" in news.columns:
+                    news = news.drop_duplicates("id", keep="last")
+            visible_manager._news = news
+            announcements = manager.announcements
+            if not announcements.empty:
+                announcements = announcements[announcements["announcement_time"] <= window_end].copy()
+            visible_manager._announcements = announcements
+            ctx._bus._news_manager = visible_manager
+            ctx.tool_call_cache["_news_data"] = news
+            ctx.tool_call_cache["_announcements_data"] = announcements
+            ctx.tool_call_cache["_market_as_of"] = window_end
         items = select_news_broadcasts(
             news,
             manager.announcements,
@@ -699,36 +1025,59 @@ class PaperTradingRunner:
                 end_date=self.config.session_date,
             )
         self._last_source = "canonical_5m"
-        return self._historical_five[
-            self._historical_five["stock_code"].astype(str).isin(codes)
-        ].copy()
+        return self._historical_five[self._historical_five["stock_code"].astype(str).isin(codes)].copy()
 
     @staticmethod
     def _merge_minutes(existing: pd.DataFrame, incoming: pd.DataFrame) -> pd.DataFrame:
         if incoming.empty:
             return existing
+        def normalize(frame):
+            frame = frame.copy()
+            frame["datetime"] = frame["datetime"].map(market_timestamp)
+            if "date" not in frame:
+                frame["date"] = frame["datetime"].dt.date
+            if "source" not in frame:
+                frame["source"] = "unknown_1m"
+            frame["source"] = frame["source"].fillna("unknown_1m")
+            return frame
+
+        incoming = normalize(incoming)
         if existing.empty:
             merged = incoming.copy()
         else:
-            merged = pd.concat([existing, incoming], ignore_index=True)
+            existing = normalize(existing)
+            latest = existing.groupby(["stock_code", "source"])["datetime"].max().to_dict()
+            fresh = [bars for key, bars in incoming.groupby(["stock_code", "source"])
+                     if key not in latest or bars["datetime"].max() >= latest[key]]
+            merged = pd.concat([existing, *fresh], ignore_index=True)
         return (
-            merged.drop_duplicates(["stock_code", "datetime"], keep="last")
-            .sort_values(["stock_code", "datetime"])
+            merged.drop_duplicates(["stock_code", "source", "datetime"], keep="last")
+            .sort_values(["stock_code", "datetime", "source"])
             .reset_index(drop=True)
         )
 
     def _publish_market(self, ctx, cutoff: datetime) -> None:
+        if self.config.mode == "live":
+            ctx.tool_call_cache["_market_as_of"] = market_timestamp(cutoff).to_pydatetime()
         if self._last_source == "canonical_5m":
             five = self._historical_five[
-                pd.to_datetime(self._historical_five["datetime"]) <= pd.Timestamp(cutoff).tz_localize(None)
+                pd.to_datetime(self._historical_five["datetime"]) <= market_timestamp(cutoff)
             ].copy()
         else:
             five = aggregate_one_minute_to_five(
                 self._raw_minutes,
-                cutoff.replace(tzinfo=None),
+                market_timestamp(cutoff),
             )
+            if (getattr(ctx, "phase_input_policy", "recorded_messages_v1") == "phase_visible_context_v2"
+                    and not five.empty):
+                # This labels only the actual complete same-source aggregation
+                # above. It is a live feed contract, never canonical quality 2.
+                known_sources = five["source"].isin({"eastmoney_1m", "sina_1m"})
+                if known_sources.any():
+                    five.loc[known_sources, "quality_contract"] = "paper_live_complete_1m_v1"
         if five.empty:
             return
+        five = five[~five["stock_code"].astype(str).isin(self._unavailable_codes)]
         for code, frame in five.groupby("stock_code"):
             normalized = frame.drop(columns=["stock_code"]).copy()
             normalized["date"] = pd.to_datetime(normalized["date"]).dt.date
@@ -736,6 +1085,8 @@ class PaperTradingRunner:
             ctx._bus.market.load_5min(str(code), normalized.reset_index(drop=True))
 
     def _emit_snapshot(self, agent_id: str, ctx, phase: str) -> None:
+        health = self._quote_health_by_agent.get(agent_id, {})
+        source = str(health.get("source", "pending"))
         prices: dict[str, Decimal] = {}
         positions = []
         for code, position in ctx.portfolio.positions.items():
@@ -774,11 +1125,12 @@ class PaperTradingRunner:
             positions=positions,
             trades=list(ctx._bus.trade_history),
             quote_health={
-                "source": self._last_source,
-                "missing_codes": self._last_missing_by_agent.get(agent_id, self._last_missing),
-                "granularity": "1m"
-                if ("1m" in self._last_source.lower() or "1min" in self._last_source.lower())
-                else "5m",
+                **health,
+                "missing_codes": self._last_missing_by_agent.get(agent_id, []),
+                "granularity": "1m" if ("1m" in source.lower() or "1min" in source.lower()) else "5m",
             },
-            observed_at=datetime.now().astimezone().isoformat(),
+            observed_at=self._market_times.get(
+                agent_id, datetime.combine(self.config.session_date, time(9, 30), MARKET_TIMEZONE)
+            ).isoformat(),
+            recorded_at=datetime.now(MARKET_TIMEZONE).isoformat(),
         )

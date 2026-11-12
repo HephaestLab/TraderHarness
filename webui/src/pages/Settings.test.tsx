@@ -3,12 +3,15 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "../api";
 import type { LLMConfig } from "../types";
 import { Settings } from "./Settings";
+import { MemoryRouter } from "react-router-dom";
 
 vi.mock("../api", () => ({
   api: {
     getLLMConfig: vi.fn(),
     saveLLMConfig: vi.fn(),
     testLLMConfig: vi.fn(),
+    executionModels: vi.fn(),
+    executorState: vi.fn(),
   },
 }));
 
@@ -26,11 +29,14 @@ describe("Settings", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockedApi.getLLMConfig.mockResolvedValue(CONFIGURED);
+    mockedApi.executionModels.mockResolvedValue({ available: true, models: [] });
+    mockedApi.executorState.mockResolvedValue({ daemon: { running: false, detached: false }, startup: { supported: true, enabled: false, detail: "登录后启动" }, settings: { desktop_notifications: false }, jobs: [], notifications: [] });
   });
 
   it("loads and displays the configured credential status", async () => {
-    render(<Settings />);
+    render(<MemoryRouter><Settings /></MemoryRouter>);
 
+    fireEvent.click(screen.getByRole("tab", {name:"其他模型 API"}));
     await screen.findByText("已配置");
     expect(screen.getByText("页面设置")).toBeInTheDocument();
     expect(screen.getByText("sk-...dUWD")).toBeInTheDocument();
@@ -39,9 +45,20 @@ describe("Settings", () => {
     expect(screen.getByPlaceholderText(/sk-\.\.\.dUWD/)).toBeInTheDocument();
   });
 
+  it("does not report a stopped executor while its first status request is pending", async () => {
+    let resolveState!: (value: Awaited<ReturnType<typeof api.executorState>>) => void;
+    mockedApi.executorState.mockReturnValue(new Promise(resolve => { resolveState = resolve; }));
+    render(<MemoryRouter><Settings /></MemoryRouter>);
+    expect(screen.queryByText("后台未运行")).not.toBeInTheDocument();
+    expect(screen.getByText("正在读取后台状态…")).toBeInTheDocument();
+    resolveState({ daemon: { running: true, detached: true }, startup: { supported: true, enabled: true, detail: "登录后启动" }, settings: { desktop_notifications: false }, jobs: [], notifications: [] });
+    await screen.findByText("后台在线");
+  });
+
   it("saves exactly the fields the user typed", async () => {
     mockedApi.saveLLMConfig.mockResolvedValue(CONFIGURED);
-    render(<Settings />);
+    render(<MemoryRouter><Settings /></MemoryRouter>);
+    fireEvent.click(screen.getByRole("tab", {name:"其他模型 API"}));
     await screen.findByText("已配置");
 
     fireEvent.change(screen.getByLabelText("API Key"), { target: { value: "sk-newsecret" } });
@@ -64,7 +81,8 @@ describe("Settings", () => {
       detail: "连接成功",
       model: "deepseek-chat",
     });
-    render(<Settings />);
+    render(<MemoryRouter><Settings /></MemoryRouter>);
+    fireEvent.click(screen.getByRole("tab", {name:"其他模型 API"}));
     await screen.findByText("已配置");
 
     fireEvent.click(screen.getByRole("button", { name: /测试连接/ }));
@@ -79,7 +97,8 @@ describe("Settings", () => {
       detail: "401 Unauthorized",
       model: "deepseek-chat",
     });
-    render(<Settings />);
+    render(<MemoryRouter><Settings /></MemoryRouter>);
+    fireEvent.click(screen.getByRole("tab", {name:"其他模型 API"}));
     await screen.findByText("已配置");
 
     fireEvent.click(screen.getByRole("button", { name: /测试连接/ }));

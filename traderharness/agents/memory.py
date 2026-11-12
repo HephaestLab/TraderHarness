@@ -110,11 +110,7 @@ class DailyMemory:
     @staticmethod
     def _status_at(record: dict, cutoff: str | None) -> str:
         status = str(record.get("status", "active"))
-        if (
-            status == "superseded"
-            and cutoff is not None
-            and str(record.get("superseded_on", "")) >= cutoff
-        ):
+        if status == "superseded" and cutoff is not None and str(record.get("superseded_on", "")) >= cutoff:
             return "active"
         return status
 
@@ -164,6 +160,22 @@ class DailyMemory:
     def audit_events(self) -> list[dict]:
         return copy.deepcopy(self._events)
 
+    def restore_events(self, events: list[dict]) -> None:
+        """Restore a committed prefix without re-appending or retaining later memories."""
+        restored = DailyMemory(self.agent_id)
+        for event in copy.deepcopy(events):
+            if event.get("event") not in {None, "daily_journal", "remember", "supersede"}:
+                raise ValueError("unknown memory event in checkpoint")
+            restored._apply_event(event)
+            restored._events.append(event)
+        if self._storage_path:
+            from traderharness.core.checkpoint import atomic_write
+
+            content = "".join(json.dumps(event, ensure_ascii=False) + "\n" for event in restored._events)
+            atomic_write(self._storage_path, content.encode("utf-8"))
+        self._entries, self._records = restored._entries, restored._records
+        self._events, self._next_id = restored._events, restored._next_id
+
     def active_records(
         self,
         *,
@@ -195,8 +207,7 @@ class DailyMemory:
             (
                 record
                 for record in self._records.values()
-                if record.get("status") == "active"
-                and record.get("memory_type") == "runtime_state"
+                if record.get("status") == "active" and record.get("memory_type") == "runtime_state"
             ),
             None,
         )
@@ -234,8 +245,7 @@ class DailyMemory:
         active = [
             record
             for record in self._records.values()
-            if self._status_at(record, cutoff) == "active"
-            and (not cutoff or record["date"] < cutoff)
+            if self._status_at(record, cutoff) == "active" and (not cutoff or record["date"] < cutoff)
         ]
         active.sort(key=lambda item: (-float(item.get("importance", 0.5)), item["memory_id"]))
         entries = self._entries
@@ -247,9 +257,7 @@ class DailyMemory:
         lines = ["=== 结构化长期记忆（环境持久化，可按 ID 检索） ==="]
         for record in active[:20]:
             tags = f" tags={','.join(record['tags'])}" if record.get("tags") else ""
-            lines.append(
-                f"- [{record['memory_id']}/{record['memory_type']}{tags}] {record['content']}"
-            )
+            lines.append(f"- [{record['memory_id']}/{record['memory_type']}{tags}] {record['content']}")
 
         lines.append("\n=== 近期交易日志 ===")
         recent_count = min(5, len(entries))

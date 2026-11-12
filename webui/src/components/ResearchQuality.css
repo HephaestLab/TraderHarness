@@ -1,0 +1,7 @@
+.research-quality { border: 1px solid #6d5833; border-left: 3px solid #d4a453; border-radius: 6px; background: #201d16; color: #e4d5b9; padding: 16px 20px; margin: 12px 0 20px; overflow-wrap: anywhere; }
+.research-quality strong { display: block; font-size: 15px; color: #f1ddad; }
+.research-quality p { margin: 8px 0; line-height: 1.65; }
+.research-quality small { display: block; line-height: 1.65; color: #bdb29e; }
+.research-quality .button { margin-top: 12px; }
+.research-quality.ready { background: #11251e; border-color: #326b53; }
+.research-quality.ready strong { color: #82d8af; }

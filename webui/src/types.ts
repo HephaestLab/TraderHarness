@@ -1,10 +1,37 @@
 export interface RuntimeStatus {
   dataset: Record<string, boolean>;
-  providers: { deepseek_configured: boolean; llm_source: "env" | "settings" | "none" };
+  providers: { deepseek_configured: boolean; llm_source: "env" | "settings" | "none"; codex_host_available?: boolean };
   security: { scope: string; public_exposure_supported: boolean };
 }
 
+export interface BusinessCoverageState {
+  status: 'ready' | 'partial' | 'unavailable'; as_of: string; first_usable_date: string | null;
+  detail: string; rows: number; named_rows: number; ratio_rows: number; usable_stocks: number;
+}
+export interface ZeroOrderDiagnosis {
+  evidence_status: 'missing' | 'recorded_calls'; order_attempts: number; rejected_orders: number;
+  conditional_submissions: number; tool_calls: number; business_queries: number; business_unavailable: number;
+  intraday_research_calls: number; reported_gaps?: { condition: string; status: string }[];
+}
+
 export type LLMConfigSource = "env" | "settings" | "none";
+
+export interface ExecutionModel { id: string; name: string; default_effort: string; efforts: string[]; is_default?: boolean }
+export interface ModelSelection { model: string; reasoning_effort: string }
+export interface ExecutionCatalog { available: boolean; models: ExecutionModel[]; error?: string; auth_mode?: string }
+export interface ExecutorJob {
+  id: string; kind: "backtest" | "paper"; target_id: string; status: string; desired: "running" | "paused" | "cancelled";
+  config: { models: Record<string, ModelSelection>; max_calls: number }; error?: string; error_code?: string;
+  attempts?: Record<string, number>; stage?: string; date?: string; last_decision_at?: string; result_file?: string;
+  last_provenance?: { requested_model: string; resolved_model: string; reasoning_effort: string; requested_reasoning_effort?: string; resolved_reasoning_effort?: string; source: string };
+  tokens?: { totalTokens?: number }; audit?: { passed: boolean; findings: number };
+}
+export interface ExecutorNotice { id: string; title: string; message: string; target: string; severity: string; read: boolean; created_at: string }
+export interface ExecutorState {
+  daemon: { running: boolean; detached: boolean; pid?: number; error?: string; last_seen?: string };
+  startup: { supported: boolean; enabled: boolean; needs_update?: boolean; detail: string };
+  settings: { desktop_notifications: boolean }; jobs: ExecutorJob[]; notifications: ExecutorNotice[];
+}
 
 export type LLMBaseUrlSource = "env" | "settings" | "default" | "none";
 
@@ -36,6 +63,72 @@ export interface AgentCard {
   max_positions: number;
   max_position_pct: number;
   builtin?: boolean;
+  strategy_spec?: Record<string, unknown>;
+  decision_card_profile?: "general" | "narrative";
+  version_metadata?: {
+    family: string;
+    number: number;
+    parent_id: string | null;
+    hypothesis: string;
+    created_at: string;
+    content_sha256: string;
+  };
+}
+
+export type PaperReviewSection = "trades" | "orders" | "decisions" | "memory" | "coverage";
+export interface PaperAnalysis {
+  account_id:string; revision:number; date:string; dates:string[]; summary:string;
+  items:PaperReviewPage['items']; offset:number;total:number;next_offset:number|null;
+  coverage?:{completed_phases:string[];expired_phases:string[];agent_summary_received:boolean};
+  data_sources:{key:string;label:string;latest:string|null;status:string;detail:string}[];data_scope:string;
+}
+export interface PaperReviewPage {
+  account_id: string;
+  revision: number;
+  section: PaperReviewSection;
+  offset: number;
+  total: number;
+  next_offset: number | null;
+  items: Array<{ id: string; index: number; data: Record<string, unknown> }>;
+}
+
+export interface ContinuousPaperAccount {
+  research_data?:PaperAnalysis['data_sources'];
+  snapshot_restored?:boolean;
+  id: string;
+  name: string;
+  agent_id: string;
+  agent_name: string;
+  created_at: string;
+  initial_cash: number;
+  cash: number;
+  status: string;
+  desired: "running" | "paused";
+  process_active: boolean;
+  recovery_required: boolean;
+  clock?: { state: string; phase?: string; cutoff?: string; next_start?: string; message?: string; as_of?: string; data_job_id?: string };
+  decision_provider?: "codex" | "api";
+  execution_mode?: "manual" | "background";
+  codex_model?: string;
+  codex_reasoning_effort?: string;
+  max_decision_calls_per_day?: number;
+  executor_status?: string | null;
+  decision_coverage?: { expired_phases: string[]; completed_phases: string[]; agent_summary_received: boolean } | null;
+  revision: number;
+  current_date: string | null;
+  completed_date: string | null;
+  error: string | null;
+  positions: Record<string, { quantity: number; avg_cost: number; buy_date: string }>;
+  trades: Array<{ stock_code: string; action: string; quantity: number; price: number; trade_date?: string; submitted_at?: string }>;
+  equity_curve: Array<[string, number]>;
+  conditional_orders: Record<string, { stock_code: string; status: string; trigger_price: number; order_id?: string; comparator?: string; quantity?: number; side?: string }>;
+  snapshot?: { account?: { cash: number; equity: number }; observed_at?: string; quote_health?: { missing_codes?: string[]; stale_codes?: string[]; incomplete_codes?: string[]; as_of?: string; source?: string } };
+}
+
+export interface StrategyChange {
+  field: string;
+  before: unknown;
+  after: unknown;
 }
 
 export interface ToolCatalogEntry {
@@ -132,7 +225,7 @@ export interface ConditionalOrder {
   stock_code: string;
   side: "buy" | "sell";
   quantity: number;
-  comparator: "price_lte" | "price_gte";
+  comparator: "price_lte" | "price_gte" | "price_lt" | "price_gt";
   trigger_price: number;
   status: "active" | "triggered" | "cancelled" | "expired";
   reasoning?: string;
@@ -218,6 +311,10 @@ export interface TradeReviewEvidence {
   bars_source?: "trajectory" | "evaluation" | "mixed" | "none";
   decision_indices: number[];
   order_tool_index?: number | null;
+  origin_tool_index?: number | null;
+  origin_tool?: ToolEvidence | null;
+  conditional_order?: Record<string, unknown> | null;
+  conditional_events?: Record<string, unknown>[];
   decisions?: DecisionEvidence[];
   order_tool?: ToolEvidence | null;
   evidence_status: "complete" | "partial";
@@ -252,6 +349,7 @@ export interface AnalysisDay {
 }
 
 export interface AnalyzedAgent {
+  zero_order_diagnosis?: ZeroOrderDiagnosis | null;
   metrics: Metrics;
   behavior: Record<string, unknown>;
   vs_benchmark: Record<string, number>;
@@ -277,6 +375,12 @@ export interface ResultAnalysis {
   end_date?: string;
   trading_days: number;
   config: Record<string, unknown>;
+  codex?: {
+    run_id?: string;
+    decision_provider?: string;
+    action_count?: number;
+    replay_verified?: boolean;
+  } | null;
   benchmark: { name: string; daily: DailyPoint[] };
   agents: Record<string, AnalyzedAgent>;
   comparison: Comparison | null;
@@ -286,14 +390,33 @@ export interface ResultAnalysis {
   };
 }
 
+export interface LiveAccount {
+  source?: string; date?: string; phase?: string; sub_window?: string; error?: string;
+  cash?: number | null; total_value?: number | null; position_count?: number; trade_count?: number; summary?: string;
+  positions?: Array<{stock_code: string; quantity: number; avg_cost?: number; current_price?: number; pnl_pct?: number}> | null;
+  trades?: Array<Record<string, unknown>>; orders?: Array<Record<string, unknown>>;
+}
+
 export interface RunState {
+  initial_cash?: number;
+  live_accounts?: Record<string, LiveAccount>;
+  codex_models?: Record<string, ModelSelection> | null;
   id: string;
-  status: "running" | "cancelling" | "cancelled" | "done" | "failed";
+  status: "running" | "cancelling" | "cancelled" | "done" | "failed" | "paused" | "pausing" | "interrupted";
   created_at: string;
   error?: string | null;
   result_file?: string | null;
   event_count?: number;
   agents?: string[];
+  decision_provider?: string;
+  phase_state?: string;
+  budget?: { accepted_calls: number; max_calls: number; remaining_calls: number };
+  current_phases?: Record<string, { date?: string; phase?: string; sub_window?: string }>;
+  progress?: {
+    accounts?: Record<string, LiveAccount>;
+    error?: string; completed_days?: number; total_days?: number; date?: string;
+    equity?: Record<string, [string, number][]>; returns_pct?: Record<string, number>;
+  } | null;
 }
 
 export interface LiveEvent {
@@ -409,4 +532,13 @@ export interface MaskingShowcase {
   };
   paired_deltas: MaskingShowcaseMetrics;
   limitations: string[];
+}
+export interface BacktestDataCheck {
+  ready: boolean;
+  start_date: string;
+  end_date: string;
+  trading_days: number;
+  history_sessions: number;
+  checks: { dataset: string; label: string; ready: boolean; detail: string; missing_dates?: string[]; missing_examples?: { date: string; stock_code: string }[] }[];
+  scope: string;
 }

@@ -43,3 +43,20 @@ def test_audit_artifacts_accepts_masked_replay_cassette(tmp_path):
 
     assert report["passed"] is True
     assert report["finding_count"] == 0
+
+
+def test_completed_result_verification_time_is_metadata_but_agent_dates_stay_audited(tmp_path):
+    artifact = tmp_path / "result.json"
+    verification = {"verified_at": "2026-10-15T09:11:06.802537+00:00"}
+    result = {"codex": {"replay_verification": verification}}
+    artifact.write_text(json.dumps(result), encoding="utf-8")
+    detector = EntityLeakDetector({})
+
+    assert audit_artifacts([artifact], detector=detector)["passed"]
+
+    result["agent_data"] = {"agent": {"codex": {"replay_verification": dict(verification)}}}
+    result["codex"]["replay_verification"]["explanation"] = "Observed 2024-03-04"
+    artifact.write_text(json.dumps(result), encoding="utf-8")
+    report = audit_artifacts([artifact], detector=detector)
+    assert report["finding_count"] == 2
+    assert {item["value"] for item in report["findings"]} == {"2024-03-04", "2026-10-15"}

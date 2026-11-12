@@ -8,6 +8,11 @@ from traderharness.tools.registry import ToolContext, ToolDefinition
 
 async def handle_complete_phase(params: dict, ctx: ToolContext) -> dict:
     """Acknowledge that the Agent, rather than an iteration cap, ended a phase."""
+    from traderharness.tools.research_gaps import validate_gaps
+
+    error = validate_gaps(params, ctx)
+    if error:
+        return error
     result = {
         "success": True,
         "status": "phase_complete",
@@ -19,10 +24,17 @@ async def handle_complete_phase(params: dict, ctx: ToolContext) -> dict:
     }
     if is_current_contract(getattr(ctx, "tool_contract_version", None)):
         result["abandon_error_codes"] = params.get("abandon_error_codes", [])
+    if getattr(ctx, 'tool_contract_version', None) == 'v13':
+        result['research_gaps'] = params.get('research_gaps', [])
     return result
 
 
 async def handle_finish_day(params: dict, ctx: ToolContext) -> dict:
+    from traderharness.tools.research_gaps import validate_gaps
+
+    error = validate_gaps(params, ctx)
+    if error:
+        return error
     result = {
         "status": "day_complete",
         "summary_saved": True,
@@ -31,6 +43,8 @@ async def handle_finish_day(params: dict, ctx: ToolContext) -> dict:
     if is_current_contract(getattr(ctx, "tool_contract_version", None)):
         result["summary"] = params.get("summary", "")
         result["abandon_error_codes"] = params.get("abandon_error_codes", [])
+    if getattr(ctx, 'tool_contract_version', None) == 'v13':
+        result['research_gaps'] = params.get('research_gaps', [])
     return result
 
 

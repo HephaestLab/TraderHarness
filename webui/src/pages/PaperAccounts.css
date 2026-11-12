@@ -1,0 +1,63 @@
+.paper-accounts-page { display: grid; gap: 22px; }
+.account-context { display: flex; justify-content: space-between; gap: 18px; align-items: center; font-size: 12px; color: var(--muted); }
+.account-context > span, .account-context > a { display: inline-flex; align-items: center; gap: 8px; }
+.account-context a { color: #6ee7b7; text-decoration: none; }
+.account-layout { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 24px; align-items: start; }
+.account-list { display: grid; gap: 12px; }
+.account-choice { display: grid; text-align: left; width: 100%; gap: 9px; color: inherit; padding: 20px; cursor: pointer; border: 1px solid var(--line); }
+.account-choice strong { font-size: 17px; overflow-wrap: anywhere; }
+.account-choice small { color: var(--muted); }
+.account-choice.selected { border-color: #6ee7b7; background: linear-gradient(115deg, #6ee7b714, transparent); }
+.account-detail { min-width: 0; display: grid; gap: 18px; }
+.account-overview { display: flex; justify-content: space-between; gap: 20px; align-items: center; padding: 26px; }
+.account-overview h2 { margin: 8px 0; font-size: 24px; overflow-wrap: anywhere; }
+.account-overview p { margin: 0; display: flex; flex-wrap: wrap; gap: 8px; color: var(--muted); font-size: 12px; }
+.account-overview code { font-size: 10px; overflow-wrap: anywhere; }
+.account-overview .button { flex-shrink: 0; }
+.account-runtime-note { font-size: 12px; line-height: 1.9; color: var(--muted); margin: 0; }
+.account-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.account-metrics .metric { padding: 20px; min-width: 0; border: 1px solid var(--line); background: #0f151e; }
+.account-metrics .metric strong { display: block; font-size: clamp(17px, 1.8vw, 26px); margin: 14px 0; overflow-wrap: anywhere; }
+.account-metrics .metric small { color: var(--muted); font-size: 11px; }
+.account-positions, .account-equity { padding: 24px; min-width: 0; }
+.account-positions h3, .account-equity h3 { margin: 0 0 20px; font-size: 15px; }
+.account-table-wrap { overflow-x: auto; }
+.account-table-wrap table { width: 100%; border-collapse: collapse; text-align: left; font-size: 12px; }
+.account-table-wrap th { font-weight: 500; color: var(--muted); }
+.account-table-wrap th, .account-table-wrap td { padding: 14px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.account-create { padding: 26px; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; }
+.account-create > div:first-child { grid-column: 1 / -1; }
+.account-create h2 { font-size: 20px; margin: 0 0 10px; }
+.account-create p { color: var(--muted); font-size: 12px; margin: 0; line-height: 1.8; }
+.account-create label { display: grid; gap: 10px; font-size: 12px; min-width: 0; }
+.account-create input, .account-create select { width: 100%; min-width: 0; }
+.account-form-actions { display: flex; justify-content: flex-end; gap: 12px; grid-column: 1 / -1; }
+.account-empty { display: flex; align-items: center; flex-direction: column; text-align: center; gap: 18px; padding: 72px 28px; }
+.account-empty > svg { color: #6ee7b7; }
+.account-empty h2 { font-size: 22px; margin: 0; }
+.account-empty p { max-width: 480px; margin: 0 0 10px; line-height: 1.8; font-size: 13px; color: var(--muted); }
+.account-review { padding: 24px; min-width: 0; }
+.account-review h3 { margin: 0 0 10px; font-size: 15px; }
+.account-review-heading, .account-review-pagination { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
+.account-review-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin: 24px 0 16px; }
+.account-review-tabs button { background: transparent; color: var(--muted); padding: 8px 12px; border: 1px solid var(--line); cursor: pointer; }
+.account-review-tabs button[aria-selected="true"] { color: #6ee7b7; border-color: #6ee7b7; }
+.account-review-records { margin: 16px 0; }
+.account-review-records details { padding: 14px 0; border-bottom: 1px solid var(--line); }
+.account-review-records summary { cursor: pointer; line-height: 1.8; font-size: 13px; overflow-wrap: anywhere; }
+.account-review-records summary small { margin-right: 12px; color: var(--muted); }
+.account-review-records pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 480px; overflow-y: auto; padding: 16px; background: #080d13; font-size: 11px; line-height: 1.8; }
+@media (max-width: 1050px) {
+  .account-layout { grid-template-columns: 1fr; }
+  .account-list { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+}
+@media (max-width: 640px) {
+  .account-context { align-items: flex-start; flex-direction: column; }
+  .account-create { grid-template-columns: 1fr; padding: 20px; }
+  .account-overview { align-items: flex-start; flex-direction: column; padding: 20px; }
+  .account-metrics { grid-template-columns: 1fr; }
+  .account-metrics .metric { padding: 16px 20px; }
+  .account-metrics .metric strong { font-size: 24px; margin: 10px 0; }
+  .account-list { grid-template-columns: 1fr; }
+  .account-positions, .account-equity { padding: 20px; }
+}

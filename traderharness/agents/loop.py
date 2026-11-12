@@ -9,7 +9,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import date
 from typing import TYPE_CHECKING
@@ -19,13 +19,18 @@ import pandas as pd
 from traderharness.agents.context import ContextManager
 from traderharness.agents.llm_client import LLMClient
 from traderharness.agents.memory import DailyMemory
+from traderharness.agents.phase_market_context import (
+    LEGACY_PHASE_INPUT_POLICY,
+    append_phase_market_snapshot,
+    validate_phase_input_policy,
+)
 from traderharness.tools._coerce import safe_int
 from traderharness.tools.contracts import (
     CURRENT_TOOL_CONTRACT_VERSION,
     is_current_contract,
     tool_example,
 )
-from traderharness.tools.registry import ToolContext, ToolRegistry
+from traderharness.tools.registry import ToolContext, ToolRegistry, is_legacy_replay_context
 
 if TYPE_CHECKING:
     from traderharness.core.budget import TokenBudget
@@ -34,6 +39,15 @@ if TYPE_CHECKING:
 
 MAX_TOOL_RESULT_CHARS = 3000
 MAX_LIVE_EVENT_TEXT_CHARS = 4000
+
+
+def _is_legacy_replay(llm_client: object, ctx: object) -> bool:
+    explicit = getattr(ctx, "legacy_replay_mode", None)
+    if explicit is not None:
+        return bool(explicit)
+    return (is_legacy_replay_context(ctx) or getattr(llm_client, "_player", None) is not None) and not bool(
+        getattr(ctx, "require_decision_card", False)
+    )
 
 
 def _live_event_text(value: object) -> tuple[str, bool]:
@@ -265,7 +279,12 @@ def _phase_protocol_instruction(ctx: ToolContext, available_tool_names) -> str:
             "不要求先回踩。完成本窗口的研究、交易及纠错后调用 complete_phase，"
             "市场时钟在此之前不会主动推进。"
         )
-    return "【当前阶段执行协议】" + duty + "\n" + _available_tools_instruction(available_tool_names)
+    instruction = "【当前阶段执行协议】" + duty + "\n" + _available_tools_instruction(available_tool_names)
+    if getattr(ctx, 'tool_contract_version', None) == 'v13':
+        from traderharness.tools.research_gaps import research_protocol
+
+        instruction += research_protocol(ctx)
+    return instruction
 
 
 def _json_safe(value):
@@ -322,6 +341,48 @@ def _serialize_tool_result(
     """Serialize tool result, truncating if over budget."""
     text = json.dumps(_json_safe(result), ensure_ascii=False, allow_nan=False, default=str)
     if len(text) > MAX_TOOL_RESULT_CHARS:
+        if (contract_version in {"v9", "v10", "v11", "v12", "v13"}
+                and isinstance(result.get("orders"), list) and "next_offset" in result):
+            # Every order on this bounded page must remain visible. History and
+            # long rationale can be reviewed separately, never silently drop rows.
+            compacted = {key: value for key, value in _json_safe(result).items() if key != "orders"}
+            compacted["orders"] = []
+            for order in _json_safe(result)["orders"]:
+                current = {
+                    key: value for key, value in order.items() if key not in {"reasoning", "revisions", "attempts"}
+                }
+                current["reasoning_preview"] = str(order.get("reasoning", ""))[:120]
+                current["revision_count"] = len(order.get("revisions", []))
+                current["attempt_count"] = len(order.get("attempts", []))
+                current["last_attempt"] = _compact_result_value(
+                    order.get("attempts", [])[-1:], list_limit=1, string_limit=160
+                )
+                compacted["orders"].append(current)
+            compacted["_truncation"] = {
+                "truncated": True,
+                "order_rows_complete": True,
+                "instruction": (
+                    "本页保留全部条件单当前状态；按 next_offset 翻页至 null。"
+                    "理由为预览，完整理由及修改/尝试历史见运行复盘。"
+                ),
+            }
+            return json.dumps(compacted, ensure_ascii=False, allow_nan=False, default=str)
+        if contract_version in {"v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13"} and isinstance(
+            result.get("positions"), list
+        ):
+            # Account totals without all holdings invite false sizing decisions.
+            # Drop verbose plans first, retaining every position's financial row.
+            keys = {"stock_code", "quantity", "avg_cost", "current_price", "market_value", "pnl_pct", "price_source"}
+            compacted = {key: value for key, value in _json_safe(result).items() if key != "positions"}
+            compacted["positions"] = [
+                {key: value for key, value in item.items() if key in keys} for item in _json_safe(result)["positions"]
+            ]
+            compacted["_truncation"] = {
+                "truncated": True,
+                "position_rows_complete": True,
+                "instruction": "已保留全部持仓财务明细；详细计划请逐只调用 get_position，完整决策证据在运行轨迹中。",
+            }
+            return json.dumps(compacted, ensure_ascii=False, allow_nan=False, default=str)
         if not is_current_contract(contract_version):
             return text[:MAX_TOOL_RESULT_CHARS] + "... (truncated)"
         original_characters = len(text)
@@ -384,6 +445,7 @@ class AgentLoop:
         token_budget: TokenBudget | None = None,
         event_bus: EventBus | None = None,
         committee=None,
+        phase_input_policy: str = LEGACY_PHASE_INPUT_POLICY,
     ) -> None:
         self.llm_client = llm_client
         self.registry = tool_registry
@@ -396,6 +458,7 @@ class AgentLoop:
         self._budget = token_budget
         self._event_bus = event_bus
         self.committee = committee
+        self.phase_input_policy = validate_phase_input_policy(phase_input_policy)
         self.trajectory: TrajectoryCollector | None = None
         self.remaining_trading_days: int | None = None
         self.total_trading_days: int | None = None
@@ -403,6 +466,9 @@ class AgentLoop:
         # sessions. Backtests and replay leave this unset, preserving their
         # historical request/action sequence exactly.
         self.cancel_check: Callable[[], bool] | None = None
+        # New sessions persist the first journal even when DailyMemory.__len__ is
+        # zero. Old cassettes retain their original prompt history explicitly.
+        self.persistent_memory = False
 
     async def run_day(
         self,
@@ -410,7 +476,23 @@ class AgentLoop:
         ctx: ToolContext,
         phase_barrier: Callable[[str, ToolContext], Awaitable[None]] | None = None,
     ) -> DayResult:
-        """执行一个完整交易日的三阶段循环。"""
+        """Exhaust the same stage protocol in its historical sequential order."""
+        result = None
+        async for _, completed in self.iter_day(current_date, ctx, phase_barrier):
+            if completed is not None:
+                result = completed
+        if result is None:
+            raise RuntimeError("Agent did not complete its trading day")
+        return result
+
+    async def iter_day(
+        self,
+        current_date: date,
+        ctx: ToolContext,
+        phase_barrier: Callable[[str, ToolContext], Awaitable[None]] | None = None,
+        settlement_barrier: Callable[[str, ToolContext], Awaitable[None]] | None = None,
+    ) -> AsyncIterator[tuple[str, DayResult | None]]:
+        """Yield only at completed phases; the engine owns sequential scheduling."""
         self._context.reset()
         self._total_tokens = 0
 
@@ -419,7 +501,7 @@ class AgentLoop:
 
         self._context.add_message({"role": "system", "content": self.system_prompt})
 
-        if self.memory:
+        if self.memory is not None and (self.persistent_memory or bool(self.memory)):
             memory_text = self.memory.to_prompt_text(
                 before_date=current_date,
                 date_masker=getattr(ctx, "date_masker", None),
@@ -445,9 +527,7 @@ class AgentLoop:
         remaining_info = ""
         if self.remaining_trading_days is not None and self.total_trading_days is not None:
             day_num = self.total_trading_days - self.remaining_trading_days
-            legacy_replay_horizon = getattr(self.llm_client, "_player", None) is not None and not getattr(
-                ctx, "require_decision_card", False
-            )
+            legacy_replay_horizon = _is_legacy_replay(self.llm_client, ctx)
             if legacy_replay_horizon:
                 # Preserve old cassette fingerprints only. New live/recorded
                 # runs never reveal the artificial end of the backtest.
@@ -472,8 +552,7 @@ class AgentLoop:
         # Legacy cassettes fingerprinted the older schema where finish_day was
         # visible in every phase. Preserve that exact surface during replay;
         # live/new recordings expose it only in the final close phase.
-        replaying = getattr(self.llm_client, "_player", None) is not None
-        legacy_replaying = replaying and not getattr(ctx, "require_decision_card", False)
+        legacy_replaying = _is_legacy_replay(self.llm_client, ctx)
         early_finish_exclude = set() if legacy_replaying else {"finish_day"}
         await self._run_phase(
             ctx,
@@ -483,6 +562,7 @@ class AgentLoop:
 
         window_exclude_tools = {"execute_code"} if getattr(ctx, "sandbox_pre_market_only", False) else set()
         non_final_window_exclude_tools = window_exclude_tools | early_finish_exclude
+        yield "pre_market", None
 
         # === Phase 2: 开盘窗口 (分两轮推进) ===
         self._flush_memory_state(ctx)
@@ -493,7 +573,11 @@ class AgentLoop:
         if phase_barrier is not None:
             await phase_barrier("open_1", ctx)
         # Rebuild focus set after pre-market watchlist mutations.
-        refresh_trading_window(ctx, window="open")
+        exact_windows = (
+            self.phase_input_policy != LEGACY_PHASE_INPUT_POLICY
+            or getattr(ctx, "tool_contract_version", None) in {"v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13"}
+        )
+        refresh_trading_window(ctx, window="open_1" if exact_windows else "open")
 
         ctx.current_phase = "open_window"
         ctx._current_sub_window = "open_1"
@@ -526,9 +610,11 @@ class AgentLoop:
         )
 
         # Round 2: 9:50-10:00 (后3根bar)
+        yield "open_1", None
         if phase_barrier is not None:
             await phase_barrier("open_2", ctx)
-            refresh_trading_window(ctx, window="open")
+        if exact_windows or phase_barrier is not None:
+            refresh_trading_window(ctx, window="open_2" if exact_windows else "open")
         ctx._current_sub_window = "open_2"
         self._process_conditional_orders(ctx, "open_2")
         half2 = self._filter_window_bars(ctx.window_minutes, 9 * 60 + 55, 10 * 60)
@@ -536,7 +622,11 @@ class AgentLoop:
         self._context.add_message(
             {
                 "role": "user",
-                "content": (f"{window_text}\n\n开盘窗口即将结束。下单则以10:00价格成交，不下单则等尾盘。"),
+                "content": (
+                    f"{window_text}\n\n开盘窗口即将结束。下单使用实际提交时的完整报价；过期指令不成交。"
+                    if getattr(ctx, "decision_deadline", None)
+                    else f"{window_text}\n\n开盘窗口即将结束。下单则以10:00价格成交，不下单则等尾盘。"
+                ),
             }
         )
         await self._run_phase(
@@ -546,6 +636,7 @@ class AgentLoop:
         )
 
         # Compress open window phase before close
+        yield "open_2", None
         self._flush_memory_state(ctx)
         await self._context.compress()
 
@@ -553,7 +644,7 @@ class AgentLoop:
         # Include same-day buys and watchlist adds that happened in the open window.
         if phase_barrier is not None:
             await phase_barrier("close_1", ctx)
-        refresh_trading_window(ctx, window="close")
+        refresh_trading_window(ctx, window="close_1" if exact_windows else "close")
 
         ctx.current_phase = "close_window"
         ctx._current_sub_window = "close_1"
@@ -586,9 +677,11 @@ class AgentLoop:
         )
 
         # Round 2: 14:50-15:00 (后3根bar)
+        yield "close_1", None
         if phase_barrier is not None:
             await phase_barrier("close_2", ctx)
-            refresh_trading_window(ctx, window="close")
+        if exact_windows or phase_barrier is not None:
+            refresh_trading_window(ctx, window="close_2" if exact_windows else "close")
         ctx._current_sub_window = "close_2"
         self._process_conditional_orders(ctx, "close_2")
         half2 = self._filter_window_bars(ctx.window_minutes, 14 * 60 + 55, 15 * 60)
@@ -596,7 +689,14 @@ class AgentLoop:
         self._context.add_message(
             {
                 "role": "user",
-                "content": (f"{window_text}\n\n收盘在即。下单则以收盘价成交。操作完成后请调用 finish_day 总结今天。"),
+                "content": (
+                    (
+                        f"{window_text}\n\n收盘在即。下单使用实际提交时的完整报价；"
+                        "15:00后不接受新指令。请调用 finish_day 总结今天。"
+                    )
+                    if getattr(ctx, "decision_deadline", None)
+                    else f"{window_text}\n\n收盘在即。下单则以收盘价成交。操作完成后请调用 finish_day 总结今天。"
+                ),
             }
         )
         await self._run_phase(
@@ -605,6 +705,10 @@ class AgentLoop:
             exclude_tools=window_exclude_tools,
         )
 
+        yield "close_2", None
+        if settlement_barrier is not None:
+            await settlement_barrier("settlement", ctx)
+
         # 确保 finish_day 被调用
         if "finish_day_summary" in ctx.tool_call_cache:
             summary = ctx.tool_call_cache["finish_day_summary"]
@@ -612,7 +716,7 @@ class AgentLoop:
             summary = await self._ensure_finish(ctx)
 
         # 保存记忆
-        if self.memory:
+        if self.memory is not None and (self.persistent_memory or bool(self.memory)):
             self._flush_memory_state(ctx)
             self.memory.add(
                 current_date,
@@ -630,10 +734,13 @@ class AgentLoop:
                 trajectory_actions = entity_masker.mask_obj(trajectory_actions)
             self.trajectory.end_day(actions=trajectory_actions, reward=reward)
 
-        return DayResult(
-            trades=ctx.trade_results,
-            summary=summary,
-            iterations=self._total_tokens,
+        yield (
+            "settlement",
+            DayResult(
+                trades=ctx.trade_results,
+                summary=summary,
+                iterations=self._total_tokens,
+            ),
         )
 
     def _emit(self, event_type: str, **kwargs) -> None:
@@ -660,6 +767,8 @@ class AgentLoop:
         self.memory.flush_runtime_state(ctx.current_date, visible_state)
 
     def _process_conditional_orders(self, ctx: ToolContext, window: str) -> None:
+        if ctx.tool_call_cache.get("_paper_conditions_managed") and window != "paper":
+            return  # Live scans belong to the environment's serialized durable transaction.
         bus = ctx._bus
         if bus is None or not hasattr(bus, "process_conditional_orders"):
             return
@@ -699,6 +808,11 @@ class AgentLoop:
                 "conditional_order",
                 {"window": window, "events": visible},
             )
+
+    def _phase_request_messages(self, ctx: ToolContext) -> list[dict]:
+        return append_phase_market_snapshot(
+            self._context.get_api_messages(), ctx, phase_input_policy=self.phase_input_policy,
+        )
 
     async def _run_phase(
         self,
@@ -757,6 +871,18 @@ class AgentLoop:
                 )
 
         for iteration_index in range(iteration_limit):
+            if getattr(ctx, "phase_expired", None) is not None and ctx.phase_expired():
+                ctx.tool_call_cache.setdefault("_paper_expired_phases", set()).add(
+                    getattr(ctx, "_current_sub_window", None) or ctx.current_phase
+                )
+                self._emit(
+                    "paper_clock",
+                    agent_id=ctx.agent_id,
+                    phase=getattr(ctx, "_current_sub_window", "pre_market"),
+                    state="window_expired",
+                    message="决策窗口已结束，等待下一阶段；不会补成交",
+                )
+                return
             if self.cancel_check is not None and self.cancel_check():
                 logger.info("Agent phase cancelled before LLM iteration")
                 return
@@ -786,6 +912,7 @@ class AgentLoop:
             semantic_premarket = (
                 ctx.current_phase == "pre_market"
                 and getattr(ctx, "require_decision_card", False)
+                and getattr(ctx, "decision_card_profile", "narrative") == "narrative"
                 and not phase_protocol
             )
             if semantic_premarket:
@@ -819,9 +946,7 @@ class AgentLoop:
                 exclude=dynamic_exclude,
                 ctx=ctx,
             )
-            if getattr(self.llm_client, "_player", None) is not None and not getattr(
-                ctx, "require_decision_card", False
-            ):
+            if _is_legacy_replay(self.llm_client, ctx):
                 # The bundled v2 demo cassette predates the optional semantic
                 # decision_card property. Runtime validation is disabled for
                 # that legacy Agent, so reproduce its exact function schema.
@@ -834,7 +959,7 @@ class AgentLoop:
                     properties.pop("decision_card", None)
             available_tool_names = {schema["function"]["name"] for schema in tools_schema}
 
-            request_messages = self._context.get_api_messages()
+            request_messages = self._phase_request_messages(ctx)
             if phase_protocol:
                 request_messages = [
                     *request_messages,
@@ -880,20 +1005,40 @@ class AgentLoop:
                         ),
                     },
                 ]
-            response = await self.llm_client.chat(
-                messages=request_messages,
-                tools=tools_schema,
-            )
+            prepare_turn = getattr(self.llm_client, "prepare_turn", None)
+            if prepare_turn is not None:
+                prepare_turn(ctx)
+            from traderharness.core.paper_execution import PaperDecisionDeadlineError
+
+            try:
+                response = await self.llm_client.chat(messages=request_messages, tools=tools_schema)
+            except PaperDecisionDeadlineError:
+                ctx.tool_call_cache.setdefault("_paper_expired_phases", set()).add(
+                    getattr(ctx, "_current_sub_window", None) or ctx.current_phase
+                )
+                self._emit("paper_clock", state="window_expired", phase=ctx.current_phase)
+                if self.trajectory:
+                    self.trajectory.record_step(
+                        ctx.current_date,
+                        "paper_window_expired",
+                        {
+                            "phase": ctx.current_phase,
+                            "sub_window": getattr(ctx, "_current_sub_window", None),
+                            "source": "environment",
+                            "reason": "No response before the live deadline",
+                        },
+                    )
+                return
             # A cancellation may arrive while the remote model request is in
             # flight. Preserve the returned response in the audit trail, but do
             # not execute tool calls (especially orders) after a safe stop.
-            discarded_after_cancel = bool(
-                self.cancel_check is not None and self.cancel_check()
-            )
+            discarded_after_cancel = bool(self.cancel_check is not None and self.cancel_check())
             # Cassette outputs are already date/entity-sanitized at record time.
             # Re-sanitizing during replay is not idempotent (alias / code rewrites
             # drift) and poisons subsequent request fingerprints.
-            is_replay = getattr(self.llm_client, "_player", None) is not None
+            is_replay = getattr(self.llm_client, "_player", None) is not None or bool(
+                getattr(self.llm_client, "_response_is_sanitized", False)
+            )
             if not is_replay:
                 date_masker = getattr(ctx, "date_masker", None)
                 entity_masker = getattr(ctx, "entity_masker", None)
@@ -923,6 +1068,10 @@ class AgentLoop:
                             ensure_ascii=False,
                         )
             record_replay_call = getattr(self.llm_client, "record_replay_call", None)
+            if discarded_after_cancel:
+                mark_discarded = getattr(self.llm_client, "mark_response_discarded", None)
+                if mark_discarded is not None:
+                    mark_discarded()
             if record_replay_call is not None:
                 record_replay_call(
                     messages=request_messages,
@@ -943,9 +1092,7 @@ class AgentLoop:
                     },
                 )
             live_content, content_truncated = _live_event_text(response.get("content"))
-            live_reasoning, reasoning_truncated = _live_event_text(
-                response.get("reasoning_content")
-            )
+            live_reasoning, reasoning_truncated = _live_event_text(response.get("reasoning_content"))
             self._emit(
                 "llm_response",
                 date=ctx.current_date,
@@ -1174,6 +1321,7 @@ class AgentLoop:
                         }
                     else:
                         correction_guard = _validate_decision_card_correction(correction_retry_arguments, arguments)
+                ctx.tool_call_id = tc["id"]
                 result = correction_guard or await self.registry.execute(tool_name, arguments, ctx)
                 if (
                     is_current_contract(self.registry.contract_version)
@@ -1223,6 +1371,14 @@ class AgentLoop:
                     error_code=result.get("error_code"),
                     result_preview=_serialize_tool_result(result),
                 )
+                # Preserve prepared context text separately from the full payload.
+                # A final tool may have no subsequent request: retrospective review
+                # must check recorded request messages before claiming delivery.
+                content = (
+                    _serialize_tool_result(result, contract_version=self.registry.contract_version)
+                    if read_only
+                    else json.dumps(result, ensure_ascii=False, default=str)
+                )
                 if self.trajectory:
                     self.trajectory.record_step(
                         ctx.current_date,
@@ -1234,19 +1390,18 @@ class AgentLoop:
                             "result": result,
                             "phase": ctx.current_phase,
                             "sub_window": getattr(ctx, "_current_sub_window", None),
+                            **(
+                                {"displayed_content": content}
+                                if self.registry.contract_version in {
+                                    "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13"
+                                }
+                                else {}
+                            ),
                         },
                     )
                 # Keep the historical serializers: read-only tools used the
                 # truncated JSON helper; write/stateful tools used raw dumps.
                 # Mixing them is load-bearing for fingerprinted cassettes.
-                content = (
-                    _serialize_tool_result(
-                        result,
-                        contract_version=self.registry.contract_version,
-                    )
-                    if read_only
-                    else json.dumps(result, ensure_ascii=False, default=str)
-                )
                 self._context.add_message(
                     {
                         "role": "tool",
@@ -1451,6 +1606,21 @@ class AgentLoop:
 
     async def _ensure_finish(self, ctx: ToolContext) -> str:
         """确保 Agent 调用了 finish_day。"""
+        if getattr(ctx, "phase_expired", None) is not None and ctx.phase_expired():
+            summary = "环境结算记录：决策窗口已结束，未收到智能体日终总结；持仓与成交按实际已确认状态保留。"
+            ctx.tool_call_cache["finish_day_summary"] = summary
+            ctx.tool_call_cache["_finish_day_protocol_failure"] = {"error_code": "paper_summary_missing", "attempts": 0}
+            if self.trajectory:
+                self.trajectory.record_step(
+                    ctx.current_date,
+                    "paper_settlement_summary",
+                    {
+                        "source": "environment",
+                        "agent_summary_received": False,
+                        "summary": summary,
+                    },
+                )
+            return summary
         self._context.add_message(
             {
                 "role": "user",
@@ -1471,7 +1641,7 @@ class AgentLoop:
                 ctx=ctx,
             )
         ]
-        request_messages = self._context.get_api_messages()
+        request_messages = self._phase_request_messages(ctx)
         response = await self.llm_client.chat(
             messages=request_messages,
             tools=tools_schema,
@@ -1549,7 +1719,7 @@ class AgentLoop:
         last_error_code = "finish_day_not_called"
 
         for attempt in range(1, 4):
-            request_messages = self._context.get_api_messages()
+            request_messages = self._phase_request_messages(ctx)
             response = await self.llm_client.chat(
                 messages=request_messages,
                 tools=tools_schema,
@@ -1657,6 +1827,7 @@ class AgentLoop:
                     },
                 }
             else:
+                ctx.tool_call_id = None
                 result = await self.registry.execute("finish_day", call_arguments, ctx)
 
             self._context.add_message(
@@ -1721,6 +1892,14 @@ class AgentLoop:
     def _build_morning_brief(ctx: ToolContext, available_tool_names: list[str] | None = None) -> str:
         """从已有数据生成晨报。包含持仓涨跌、总收益率、板块概览、P0公告、P1政策。"""
         lines = ["=== 市场晨报 ==="]
+        if getattr(ctx, "tool_contract_version", None) in {"v12", "v13"}:
+            from traderharness.core.market_profile import historical_stamp_tax_rate
+
+            tax_pct = (historical_stamp_tax_rate(ctx.current_date) * 100).normalize()
+            lines.append(
+                f"\n当日费用：买卖佣金0.025%（每笔最低5元）；卖出印花税{tax_pct}%。"
+                "佣金与税额分别四舍五入至分；买入不收印花税。"
+            )
 
         # 总资产与收益率 — 盘前只能用昨收，禁止用当日开盘窗成交价（防前视）。
         from traderharness.agents.window_context import previous_close_prices
@@ -1831,7 +2010,7 @@ class AgentLoop:
         if p1_policy:
             lines.append("\n=== P1 政策快讯 ===")
             for news in p1_policy[:5]:
-                lines.append(f"  {news['content'][:100]}")
+                lines.append(f"  {AgentLoop._news_excerpt(ctx, news['content'], 100)}")
 
         # 自选股行情
         watchlist = ctx.tool_call_cache.get("watchlist", {})
@@ -1860,6 +2039,10 @@ class AgentLoop:
                 lines.append("\n环境托管的活动条件单:")
                 for order in active_conditions:
                     symbol = "≤" if order["comparator"] == "price_lte" else "≥"
+                    if getattr(ctx, "tool_contract_version", None) in {"v7", "v8", "v9", "v10", "v11", "v12", "v13"}:
+                        symbol = {"price_lt": "<", "price_lte": "≤", "price_gt": ">", "price_gte": "≥"}[
+                            order["comparator"]
+                        ]
                     lines.append(
                         f"  [{order['order_id']}] {order['side']} {order['stock_code']} "
                         f"价格{symbol}{order['trigger_price']:.2f}，数量{order['quantity']}，"
@@ -1894,6 +2077,20 @@ class AgentLoop:
         return entity_masker.mask_text(brief) if entity_masker is not None else brief
 
     @staticmethod
+    def _news_excerpt(ctx: ToolContext, content: str, limit: int) -> str:
+        # A name cut in half cannot be recognized by the final masking pass.
+        # Keep old contracts byte-for-byte reproducible; v7 masks before slicing.
+        if getattr(ctx, "tool_contract_version", None) in {"v7", "v8", "v9", "v10", "v11", "v12", "v13"}:
+            date_masker = getattr(ctx, "date_masker", None)
+            if date_masker is not None:
+                content = date_masker.mask_text(content)
+            entity_masker = getattr(ctx, "entity_masker", None)
+            if entity_masker is not None:
+                content = entity_masker.sanitize_agent_text(content)
+            return content[:limit] + ("…" if len(content) > limit else "")
+        return content[:limit]
+
+    @staticmethod
     def _format_window_news(ctx: ToolContext, window: str) -> str:
         """Format intra-day news for trading windows."""
         from datetime import datetime
@@ -1916,6 +2113,9 @@ class AgentLoop:
             start = datetime.combine(ctx.current_date, datetime.min.time()).replace(hour=10, minute=0)
             end = datetime.combine(ctx.current_date, datetime.min.time()).replace(hour=14, minute=30)
 
+        live_cutoff = ctx.tool_call_cache.get("_market_as_of")
+        if live_cutoff is not None:
+            end = live_cutoff
         p0, p1 = news_mgr.get_window_news(target_codes, start, end)
 
         if not p0 and not p1:
@@ -1927,7 +2127,7 @@ class AgentLoop:
                 lines.append(f"  [公告] {ann['stock_code']}: {ann['title']}")
         if p1:
             for news in p1[:3]:
-                lines.append(f"  [政策] {news['content'][:80]}")
+                lines.append(f"  [政策] {AgentLoop._news_excerpt(ctx, news['content'], 80)}")
 
         text = "\n".join(lines)
         date_masker = getattr(ctx, "date_masker", None)
@@ -1987,5 +2187,6 @@ class AgentLoop:
                     f"  {float(row['open']):8.2f} {float(row['high']):7.2f} "
                     f"{float(row['low']):7.2f} {float(row['close']):7.2f} "
                     f"{safe_int(row.get('volume', 0)):>8}"
+                    + ('股' if getattr(ctx, 'tool_contract_version', None) == 'v13' else '')
                 )
         return mask("\n".join(lines))

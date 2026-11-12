@@ -14,7 +14,7 @@ import json
 import math
 from typing import Any
 
-CURRENT_TOOL_CONTRACT_VERSION = "v5"
+CURRENT_TOOL_CONTRACT_VERSION = "v13"
 
 STOCK_CODE_DESCRIPTION = (
     "证券代码。必须原样复制晨报、行情或其他工具返回的完整可见代码；"
@@ -94,7 +94,7 @@ TOOL_RESULT_SUMMARIES: dict[str, str] = {
     "screen_behavioral_cycle": "行为量价候选、样本规模、匹配规模和点时规则。",
     "get_sector_summary": "板块平均涨跌、成分数量和领涨/领跌候选。",
     "get_narrative_sector_summary": "板块多周期强度、扩散和龙头比较证据。",
-    "get_fundamentals": "已公开最新财务指标；比率字段单位为百分比。",
+    "get_fundamentals": "已公开最新财务指标；比率字段为小数比值，0.15 表示 15%。",
     "get_business_segments": "主营分部、收入占比、毛利率和亿元人民币收入。",
     "get_valuation": "PE/PB/PS、换手率、ST状态和数据日期。",
     "get_announcements": "公告标题、点时时间、类型和匹配总数。",
@@ -121,7 +121,7 @@ TOOL_NOTES: dict[str, str] = {
     "get_kline": "只返回严格早于当前交易日的日K；当日5分钟数据由窗口消息或沙箱 get_kline_5min 提供。",
     "get_stock_price": "盘前返回D-1日线；盘中返回当前已揭示子窗口的最新5分钟收盘价，并标明来源。",
     "get_narrative_sector_summary": "每个交易日最多查询两个不同板块；预算耗尽不可重试。",
-    "get_fundamentals": "roe、net_profit_margin、gross_margin 和同比字段统一以百分比返回。",
+    "get_fundamentals": "roe、net_profit_margin、gross_margin 和同比字段保留原始小数比值（ratio），0.15 表示 15%。",
     "get_business_segments": "revenue_100m_cny 的单位是亿元人民币，不使用含糊的 billion 字段名。",
     "get_announcements": "成功结果同时包含标题和点时时间。",
     "get_narrative_news": "每个交易日最多执行两个不同查询；预算耗尽不可重试。",
@@ -225,7 +225,7 @@ DECISION_CARD_FIELD_DESCRIPTIONS: dict[str, str] = {
 
 
 def is_current_contract(version: str | None) -> bool:
-    return version == CURRENT_TOOL_CONTRACT_VERSION
+    return version in {"v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", CURRENT_TOOL_CONTRACT_VERSION}
 
 
 def tool_example(name: str) -> dict[str, Any] | None:
@@ -262,6 +262,10 @@ def build_current_parameters(name: str, legacy_parameters: dict, ctx: Any = None
     schema = copy.deepcopy(legacy_parameters or {})
     schema.setdefault("type", "object")
     properties = schema.setdefault("properties", {})
+    if name in {'complete_phase', 'finish_day'} and getattr(ctx, 'tool_contract_version', None) == 'v13':
+        from traderharness.tools.research_gaps import gap_schema
+
+        properties['research_gaps'] = gap_schema()
     schema.setdefault("required", [])
     schema["additionalProperties"] = False
 
@@ -309,6 +313,15 @@ def build_current_parameters(name: str, legacy_parameters: dict, ctx: Any = None
         properties["volume_min"].setdefault("minimum", 0)
         properties["max_results"]["minimum"] = 1
         properties["max_results"]["maximum"] = 30
+    elif name == "list_conditional_orders" and getattr(ctx, "tool_contract_version", None) in {
+        "v9", "v10", "v11", "v12", "v13"
+    }:
+        properties["offset"] = {"type": "integer", "minimum": 0, "default": 0}
+        properties["limit"] = {"type": "integer", "minimum": 1, "maximum": 5, "default": 5}
+        properties["order_id"] = {
+            "type": "string", "minLength": 1, "maxLength": 128,
+            "description": "可选精确单号过滤；查已触发或取消订单时设 status=all。按 next_offset 翻页直至 null。",
+        }
     elif name == "search_memory":
         properties["memory_type"]["enum"] = [
             "lesson",
@@ -348,11 +361,24 @@ def build_current_parameters(name: str, legacy_parameters: dict, ctx: Any = None
         properties["code"].setdefault("minLength", 1)
         properties["code"].setdefault("maxLength", 20000)
     elif name == "place_order":
+        general_decision = getattr(ctx, "decision_card_profile", "narrative") == "general"
+        if general_decision:
+            from traderharness.tools.decision_evidence import general_decision_schema
+
+            properties["decision_card"] = general_decision_schema()
         properties["quantity"]["minimum"] = 0
         properties["reasoning"].setdefault("minLength", 1)
         properties["expected_holding_days"].setdefault("minimum", 1)
         properties["confirmation_level"].setdefault("exclusiveMinimum", 0)
         properties["original_structural_stop"].setdefault("exclusiveMinimum", 0)
+        if getattr(ctx, "tool_contract_version", None) in {"v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13"}:
+            properties["protective_comparator"] = {
+                "type": "string",
+                "enum": ["price_lte", "price_lt"],
+                "description": (
+                    "冻结保护单关系：price_lt 为严格跌破，price_lte 为小于等于（默认）。必须与策略退出规则一致。"
+                ),
+            }
         schema.setdefault("allOf", []).append(
             {
                 "if": {
@@ -385,6 +411,8 @@ def build_current_parameters(name: str, legacy_parameters: dict, ctx: Any = None
                 }
             )
         if getattr(ctx, "require_decision_card", False):
+            if general_decision:
+                schema.setdefault("required", []).append("decision_card")
             schema["allOf"].append(
                 {
                     "if": {
@@ -395,6 +423,8 @@ def build_current_parameters(name: str, legacy_parameters: dict, ctx: Any = None
                 }
             )
     elif name == "manage_conditional_order":
+        if getattr(ctx, "tool_contract_version", None) in {"v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13"}:
+            properties["comparator"]["enum"] = ["price_lte", "price_gte", "price_lt", "price_gt"]
         properties.pop("expires_day_index", None)
         properties["expires_in_trading_days"] = {
             "type": "integer",
@@ -472,7 +502,13 @@ def build_current_parameters(name: str, legacy_parameters: dict, ctx: Any = None
                     "properties": {
                         "action": {"const": "sell"},
                         "quantity": {"const": 0},
-                        "comparator": {"const": "price_lte"},
+                        "comparator": (
+                            {"enum": ["price_lte", "price_lt"]}
+                            if getattr(ctx, "tool_contract_version", None) in {
+                                "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13"
+                            }
+                            else {"const": "price_lte"}
+                        ),
                     },
                     "required": ["action", "quantity", "comparator"],
                 },

@@ -26,17 +26,20 @@ _METADATA_KEYS = {
 }
 
 
-def artifact_strings(value: Any, location: str = "$") -> Iterable[tuple[str, str]]:
+def artifact_strings(
+    value: Any, location: str = "$", *, _path: tuple[str | int, ...] = ()
+) -> Iterable[tuple[str, str]]:
     """Yield Agent-visible strings and their JSON-style locations."""
     if isinstance(value, str):
         yield location, value
     elif isinstance(value, dict):
         for key, item in value.items():
-            if key not in _METADATA_KEYS:
-                yield from artifact_strings(item, f"{location}.{key}")
+            verification_timestamp = _path == ("codex", "replay_verification") and key == "verified_at"
+            if key not in _METADATA_KEYS and not verification_timestamp:
+                yield from artifact_strings(item, f"{location}.{key}", _path=(*_path, key))
     elif isinstance(value, list):
         for index, item in enumerate(value):
-            yield from artifact_strings(item, f"{location}[{index}]")
+            yield from artifact_strings(item, f"{location}[{index}]", _path=(*_path, index))
 
 
 def load_artifact(path: Path) -> Any:

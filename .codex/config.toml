@@ -1,0 +1,20 @@
+# Repo-local Codex integration. The launcher prefers this checkout's .venv and
+# keeps the TraderHarness server on stdio; no network listener is exposed.
+mcp_optional_startup_grace_ms = 30000
+
+[mcp_servers.traderharness]
+command = "python"
+args = ["plugins/traderharness/scripts/launch_mcp.py"]
+cwd = "."
+env_vars = [
+    "TRADERHARNESS_HOME",
+    "TRADERHARNESS_WEB_URL",
+    "TRADERHARNESS_PYTHON",
+    "TRADERHARNESS_REPO_ROOT",
+    "PYTHONPATH",
+    "PATH",
+    "USERPROFILE",
+    "HOME",
+]
+startup_timeout_sec = 30
+tool_timeout_sec = 3600

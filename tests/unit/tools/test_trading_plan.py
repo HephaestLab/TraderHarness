@@ -107,6 +107,31 @@ def _buy_args() -> dict:
     }
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("contract", "comparator", "stop", "accepted"),
+    [
+        ("v9", "price_lt", 10.0, True),
+        ("v9", "price_lte", 10.0, False),
+        ("v9", "price_lt", 10.01, False),
+        ("v9", "price_lt", 9.99, True),
+        ("v9", "price_lte", 9.99, True),
+        ("v8", "price_lt", 10.0, False),
+    ],
+)
+async def test_entry_respects_strict_stop_equality_and_legacy_replay(contract, comparator, stop, accepted):
+    ctx, bus = _ctx()
+    ctx.tool_contract_version = contract
+    result = await handle_place_order(
+        _buy_args() | {"original_structural_stop": stop, "protective_comparator": comparator}, ctx
+    )
+    assert result["success"] is accepted, result
+    assert bus.calls == int(accepted)
+    if accepted:
+        assert bus.conditional_orders[0]["comparator"] == comparator
+        assert bus.conditional_orders[0]["trigger_price"] == Decimal(str(stop))
+
+
 def _decision_card(**overrides) -> dict:
     card = {
         "decision": "trade",

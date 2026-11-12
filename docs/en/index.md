@@ -1,16 +1,16 @@
 ---
-seo_title: TraderHarness — Auditable Backtesting for LLM Trading Agents
-description: Open-source infrastructure for leakage-resistant LLM trading-agent backtests on China A-shares, with point-in-time data, masked identities, deterministic replay, and auditable trajectories.
+seo_title: Test Trading Strategies with Codex — Backtest, Review and Iterate | TraderHarness
+description: Turn a natural-language strategy into a frozen version with Codex. Backtest China A-share history, review trade evidence, compare revisions and validate on a held-out period using an independent Skill.
 lang: en
 ---
 
-# A fair historical market for LLM trading agents
+# Give Codex a trading idea. Check what it actually does.
 
-LLM trading agents can appear successful for the wrong reason: the model may recognize a company, a date, or an entire historical price path from its training data. Ordinary look-ahead checks do not control that memory channel.
+Describe entry, exit and sizing rules in plain language. Codex creates a strategy version, executes it against real China A-share history, and reviews each trade, return and drawdown. To test an improvement, keep the baseline and evaluate the revision on a period reserved in advance.
 
-**TraderHarness is an open-source market environment for testing what an agent can do with only the evidence available at the simulated time.** It combines point-in-time data, deterministic date and entity masking, progressive 5-minute execution, one controlled order path, fingerprinted replay, and full-fidelity trajectories for reinforcement learning, behavior analysis, and evaluation.
+**TraderHarness is an open-source local research environment.** Codex makes decisions; TraderHarness controls the clock, visible data, simulated accounts and matching, and records replayable evidence. The independent Skill uses your Codex account without a separate model-provider API key. The new workflow is currently available from source and local acceptance bundles, not the public PyPI 1.1.0 release.
 
-[Run the no-key demo](quickstart.md){ .md-button .md-button--primary }
+[Start with the Codex Skill](codex-skill.md){ .md-button .md-button--primary }
 [See the masked experiment](masking-ab-showcase.md){ .md-button }
 [Read the evaluation guide](guides/agent-stock-backtesting.md){ .md-button }
 

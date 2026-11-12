@@ -10,6 +10,8 @@ from traderharness.data.stock_registry_loader import (
 def test_a_share_code_filter():
     assert is_a_share_stock_code("600519")
     assert is_a_share_stock_code("301001")
+    # Present in the audited 2026-09-24 BaoStock whole-market response.
+    assert is_a_share_stock_code("302132")
     assert is_a_share_stock_code("688001")
     assert is_a_share_stock_code("920001")
     assert not is_a_share_stock_code("399262")

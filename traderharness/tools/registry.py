@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -24,8 +24,18 @@ from traderharness.tools.contracts import (
     tool_example,
     validate_instance,
 )
+from traderharness.tools.decision_evidence import attach_evidence
+from traderharness.tools.security_resolution import resolve_security_code
 
 logger = logging.getLogger(__name__)
+
+
+def is_legacy_replay_context(ctx: Any) -> bool:
+    """Classify legacy replay while supporting old lightweight test contexts."""
+    explicit = getattr(ctx, "legacy_replay_mode", None)
+    if explicit is not None:
+        return bool(explicit)
+    return bool(getattr(ctx, "replay_mode", False)) and not bool(getattr(ctx, "require_decision_card", False))
 
 
 @dataclass
@@ -50,6 +60,8 @@ class ToolContext:
     max_positions: int = 4
     require_structured_plan: bool = False
     require_decision_card: bool = False
+    decision_card_profile: str = "narrative"
+    strategy_rule_ids: frozenset[str] = frozenset()
     require_phase_completion: bool = False
     minimum_holding_days: int = 0
     day_index: int = 0
@@ -64,9 +76,24 @@ class ToolContext:
     date_masker: Any = None
     entity_masker: Any = None
     replay_mode: bool = False
+    legacy_replay_mode: bool | None = None
     tool_contract_version: str = "v4"
     _bus: Any = field(default=None, repr=False)
     _workspace: Any = field(default=None, repr=False)
+    before_tool: Any = field(default=None, repr=False)
+    phase_expired: Any = field(default=None, repr=False)
+    tool_executor: Any = field(default=None, repr=False)
+    security_resolution_policy: str = "exact_v1"
+    phase_input_policy: str = "recorded_messages_v1"
+    phase_market_scope_codes: list[str] = field(default_factory=list)
+    phase_market_scope_reason: str = ""
+    phase_market_as_of: datetime | None = None
+    execution_epoch_id: str | None = None
+    execution_epoch_sha256: str | None = None
+
+    def is_legacy_replay(self) -> bool:
+        """Preserve old cassette surfaces unless the caller explicitly classifies replay."""
+        return is_legacy_replay_context(self)
 
 
 @dataclass
@@ -95,6 +122,13 @@ class ToolDefinition:
         if is_current_contract(contract_version):
             description = build_current_description(self.name, description)
             parameters = build_current_parameters(self.name, parameters, ctx)
+        if contract_version in {"v8", "v9", "v10", "v11", "v12", "v13"} and self.name == "execute_code":
+            description += (
+                "\n沙箱 market.get_stock_price(code) 返回上一完整日线，并非当前盘中报价。"
+                "当前价使用原生 get_stock_price 工具；代码研究可读取 market.get_kline_5min(code)"
+                " 中最后一条已到达行情。日期遮罩时其 datetime 使用虚拟日历供 .dt 计算，"
+                "返回文本显示 D+0；历史日线 date 为相对今天的日数。NaN/Infinity 输出记为 null。"
+            )
         return {
             "type": "function",
             "function": {
@@ -275,6 +309,11 @@ class ToolRegistry:
         }
 
     async def execute(self, name: str, arguments: dict, ctx: ToolContext) -> dict:
+        if getattr(ctx, "tool_executor", None) is not None:
+            return await ctx.tool_executor(name, arguments, ctx, lambda: self._execute(name, arguments, ctx))
+        return await self._execute(name, arguments, ctx)
+
+    async def _execute(self, name: str, arguments: dict, ctx: ToolContext) -> dict:
         tool = self._tools.get(name)
         if tool is None:
             return {
@@ -358,8 +397,36 @@ class ToolRegistry:
             internal_arguments = (
                 masker.unmask_obj(arguments) if masker is not None and not tool.handler_masks_egress else arguments
             )
+            if (
+                not tool.handler_masks_egress
+                and isinstance(internal_arguments, dict)
+                and "stock_code" in internal_arguments
+            ):
+                original_code = internal_arguments["stock_code"]
+                resolved_code = resolve_security_code(ctx, original_code)
+                if resolved_code is not original_code:
+                    # Preserve the Agent-authored arguments used by audit,
+                    # evidence, recovery, and request fingerprints.
+                    internal_arguments = {**internal_arguments, "stock_code": resolved_code}
+            if getattr(ctx, "before_tool", None) is not None:
+                await ctx.before_tool(name, internal_arguments, ctx)
+            if (
+                self.contract_version in {"v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13"}
+                and ctx.current_phase != "pre_market"
+                and getattr(ctx, "_bus", None) is not None
+                and name in {"get_portfolio", "get_position", "get_watchlist", "place_order", "execute_code"}
+            ):
+                from traderharness.agents.window_context import refresh_trading_window
+
+                window = getattr(ctx, "_current_sub_window", None)
+                if window in {"open_1", "open_2", "close_1", "close_2"}:
+                    refresh_trading_window(ctx, window=window)
             result = await tool.handler(internal_arguments, ctx)
+            from traderharness.tools.research_gaps import record_research_check
+
+            record_research_check(name, internal_arguments, result, ctx)
             if tool.handler_masks_egress:
+                result = attach_evidence(name, arguments, result, ctx)
                 if is_current_contract(self.contract_version):
                     if "error" in result or result.get("success") is False:
                         return self._error_payload(name, arguments, result)
@@ -373,7 +440,7 @@ class ToolRegistry:
                 # Tool handlers are re-executed during deterministic replay;
                 # new decision-card cassettes therefore use the same sanitizer
                 # as live runs. Legacy demo cassettes keep their old fingerprint.
-                if not ctx.replay_mode or ctx.require_decision_card:
+                if not ctx.is_legacy_replay():
                     result = masker.sanitize_agent_obj(result)
             if (
                 getattr(ctx, "require_decision_card", False)
@@ -397,6 +464,7 @@ class ToolRegistry:
                     canonical_code = internal_arguments.get("stock_code")
                     if canonical_code:
                         by_code[str(canonical_code)] = result
+            result = attach_evidence(name, arguments, result, ctx)
             if is_current_contract(self.contract_version):
                 if "error" in result or result.get("success") is False:
                     return self._error_payload(name, arguments, result)
@@ -421,7 +489,7 @@ class ToolRegistry:
             masker = ctx.entity_masker
             if masker is not None:
                 result = masker.mask_obj(result)
-                if not ctx.replay_mode or ctx.require_decision_card:
+                if not ctx.is_legacy_replay():
                     result = masker.sanitize_agent_obj(result)
             if is_current_contract(self.contract_version):
                 return self._error_payload(

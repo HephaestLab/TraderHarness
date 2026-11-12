@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import json
+import mimetypes
 import os
 import re
 from datetime import date, timedelta
@@ -71,6 +72,18 @@ class PaperManagerProtocol(Protocol):
     def artifact_path(self, session_id: str, name: str) -> Path | None: ...
 
 
+class CodexWebManagerProtocol(Protocol):
+    """Web projection of runs that remain owned by the Codex MCP process."""
+
+    def list_web_runs(self) -> list[dict[str, Any]]: ...
+
+    def get_web_run(self, run_id: str) -> dict[str, Any] | None: ...
+
+    def cancel_web_run(self, run_id: str) -> bool: ...
+
+    def web_events(self, run_id: str): ...
+
+
 class AgentCardPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -91,6 +104,13 @@ class AgentCardPayload(BaseModel):
     @classmethod
     def valid_tools(cls, value: list[str] | None) -> list[str]:
         return normalize_allowed_tools(value)
+
+
+class StrategyVersionPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    card_data: dict[str, Any]
+    parent_id: str = ""
+    hypothesis: str = Field(default="", max_length=5000)
 
 
 class RunRequest(BaseModel):
@@ -118,6 +138,27 @@ class RunRequest(BaseModel):
         if self.start_date > self.end_date:
             raise ValueError("开始日期不能晚于结束日期")
         return self
+
+
+class BacktestDataRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    agent_ids: list[str] = Field(min_length=1, max_length=8)
+    start_date: date
+    end_date: date
+
+
+class PaperAccountRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    agent_id: str = Field(pattern=r"^[a-z0-9][a-z0-9-]{1,63}$")
+    name: str = Field(min_length=1, max_length=100)
+    initial_cash: int = Field(default=1_000_000, gt=0)
+    poll_seconds: int = Field(default=60, ge=15, le=300)
+    max_attention_codes: int = Field(default=8, ge=1, le=20)
+    decision_provider: Literal["codex", "api"] = "codex"
+    max_decision_calls_per_day: int = Field(default=150, ge=1, le=10000)
+    execution_mode: Literal["manual", "background"] = "manual"
+    codex_model: str = Field(default="", max_length=150)
+    codex_reasoning_effort: str = Field(default="", max_length=20)
 
 
 class PaperSessionRequest(BaseModel):
@@ -280,9 +321,12 @@ def create_app(
     *,
     run_manager: RunManagerProtocol | None = None,
     paper_manager: PaperManagerProtocol | None = None,
+    codex_manager: CodexWebManagerProtocol | None = None,
     dataset_path: Path | None = None,
     results_path: Path | None = None,
     agents_path: Path | None = None,
+    paper_accounts=None,
+    data_management=None,
 ) -> FastAPI:
     """Create an app with injectable storage and runner dependencies."""
     if run_manager is None:
@@ -305,21 +349,52 @@ def create_app(
             agent_root=agent_root,
         )
 
+    if paper_accounts is None:
+        from traderharness.paths import paper_dir
+        from traderharness.server.paper_accounts import PaperAccountManager
+
+        paper_accounts = PaperAccountManager(
+            storage_root=(paper_dir() if dataset_path is None else data_root.parent / "paper") / "accounts",
+            dataset_root=data_root,
+            agent_root=agent_root,
+        )
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def lifespan(app):
+        paper_accounts.recover_running()
+        yield
+        paper_accounts.shutdown()
+
     app = FastAPI(
         title="TraderHarness API",
         version=__version__,
         docs_url="/api/docs",
         openapi_url="/api/openapi.json",
+        lifespan=lifespan,
     )
+    app.state.paper_accounts = paper_accounts
+    from traderharness.data.management import DataManagement
+    from traderharness.server.data_api import attach_data_api
+
+    app.state.data_management = data_management or DataManagement(data_root)
+    attach_data_api(app, app.state.data_management)
+    from traderharness.server.executor_api import attach_executor_api
+    attach_executor_api(app, codex_manager)
+
+    @app.get("/api/experiments")
+    def list_strategy_experiments():
+        from traderharness.codex.session import CodexSessionManager
+
+        reader = codex_manager if callable(getattr(codex_manager, "list_experiments", None)) else CodexSessionManager()
+        return reader.list_experiments()["experiments"]
 
     # Result artifacts are immutable once written (rewrites bump mtime), so
     # (size, mtime_ns)-keyed caches avoid re-parsing potentially huge JSON
     # files on every library/dossier request. Analysis payloads are large,
     # so that cache is kept small; summaries are tiny and kept per file.
     summary_cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
-    analysis_cache: dict[
-        tuple[str, bool, str], tuple[tuple[int, int], dict[str, Any]]
-    ] = {}
+    analysis_cache: dict[tuple[str, bool, str], tuple[tuple[int, int], dict[str, Any]]] = {}
     entity_revealer_cache: dict[str, tuple[tuple[int, int], Any]] = {}
     analysis_cache_max_entries = 4
 
@@ -346,6 +421,7 @@ def create_app(
             "providers": {
                 "deepseek_configured": bool(os.environ.get("DEEPSEEK_API_KEY")),
                 "llm_source": llm_config_status()["source"],
+                "codex_host_available": codex_manager is not None,
                 "paper_one_minute": True,
             },
             "security": {
@@ -354,6 +430,48 @@ def create_app(
             },
         }
 
+    business_cache: dict[str, Any] = {}
+
+    @app.post('/api/data/preflight')
+    def backtest_data_preflight(payload: BacktestDataRequest):
+        from traderharness.data.preflight import inspect_backtest_data
+
+        cards = [load_card(agent_id) for agent_id in payload.agent_ids]
+        if any(card is None for card in cards):
+            raise HTTPException(404, '所选策略不存在，请刷新策略列表。')
+        try:
+            return inspect_backtest_data(data_root, payload.start_date, payload.end_date,
+                                         [card.to_dict() for card in cards])
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get('/api/data/business-coverage')
+    def business_coverage(as_of: date | None = None):
+        from traderharness.data.business_segments import SNAPSHOT_FILENAME, inspect_segments, load_segments
+
+        paths = [data_root / 'business_segments.parquet', data_root / SNAPSHOT_FILENAME]
+        stamp = tuple((p.stat().st_mtime_ns, p.stat().st_size) if p.is_file() else None for p in paths)
+        if business_cache.get('stamp') != stamp:
+            try:
+                frame = load_segments(data_root, include_snapshots=True)
+            except (ValueError, OSError, KeyError):
+                return {'status':'unavailable', 'rows':0, 'named_rows':0, 'ratio_rows':0, 'usable_stocks':0,
+                    'as_of':str(as_of or date.today()), 'first_usable_date':None,
+                    'detail':'主营数据文件无法读取，请重新采集并验证。'}
+            business_cache.update(stamp=stamp, frame=frame)
+        frame = business_cache['frame']
+        target = str(as_of or date.today())
+        quality = inspect_segments(frame, as_of=target)
+        first = None
+        if not frame.empty and {'segment_name','pub_date'} <= set(frame.columns):
+            named = frame[frame.segment_name.fillna('').astype(str).str.strip().ne('')]
+            if not named.empty:
+                first = str(named.pub_date.min())
+        detail = ('所选开始日已有可用主营数据。' if quality['status'] == 'ready' else
+            '所选开始日的主营披露不完整，部分公司缺少分部名称或收入占比。' if quality['status'] == 'partial' else
+            '所选开始日没有可识别的主营数据。依赖公司与主题关联的策略可能长期观望，请先准备该时点的披露资料。')
+        return {**quality, 'as_of':target, 'first_usable_date':first, 'detail':detail}
+
     @app.get("/api/showcase/masking-ab")
     def masking_ab_showcase() -> dict[str, Any]:
         """Return the credential-free, precomputed masking experiment summary."""
@@ -361,12 +479,7 @@ def create_app(
 
         resource = files("traderharness.demo").joinpath("masking_ab_showcase.json")
         candidate = Path(str(resource))
-        source_candidate = (
-            Path(__file__).resolve().parents[2]
-            / "traderharness"
-            / "demo"
-            / "masking_ab_showcase.json"
-        )
+        source_candidate = Path(__file__).resolve().parents[2] / "traderharness" / "demo" / "masking_ab_showcase.json"
         selected = candidate if candidate.is_file() else source_candidate
         if not selected.is_file():
             raise HTTPException(404, "Masking A/B showcase artifact is missing")
@@ -442,11 +555,40 @@ def create_app(
     def get_tools() -> list[dict[str, Any]]:
         return tool_catalog_payload()
 
+    @app.post("/api/strategies/versions", status_code=201)
+    def create_strategy_version(payload: StrategyVersionPayload) -> dict[str, Any]:
+        from traderharness.codex.strategies import StrategyStore
+
+        try:
+            return StrategyStore(agent_root).create(
+                payload.card_data,
+                parent_id=payload.parent_id,
+                hypothesis=payload.hypothesis,
+            )
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.get("/api/strategies/compare")
+    def compare_strategy_versions(left_id: str, right_id: str) -> dict[str, Any]:
+        from traderharness.codex.strategies import StrategyStore
+
+        try:
+            return StrategyStore(agent_root).compare(left_id, right_id)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.get("/api/strategies/{card_id}")
+    def get_strategy_version(card_id: str) -> dict[str, Any]:
+        from traderharness.codex.strategies import StrategyStore
+
+        try:
+            return StrategyStore(agent_root).get(card_id)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     @app.post("/api/agents", status_code=201)
     def create_agent(payload: AgentCardPayload) -> dict[str, Any]:
-        existing = (
-            load_card(payload.id) if use_builtin_agents else load_card(payload.id, agent_root)
-        )
+        existing = load_card(payload.id) if use_builtin_agents else load_card(payload.id, agent_root)
         if existing is not None:
             raise HTTPException(409, "智能体 ID 已存在")
         card = AgentCard.from_dict(payload.model_dump())
@@ -460,6 +602,8 @@ def create_app(
         existing = load_card(agent_id) if use_builtin_agents else load_card(agent_id, agent_root)
         if existing is None:
             raise HTTPException(404, "未找到智能体")
+        if existing.version_metadata:
+            raise HTTPException(409, "策略版本已固化，请创建新版本以保留原实验依据")
         card = AgentCard.from_dict(payload.model_dump())
         save_card(card, agent_root)
         return card.to_dict()
@@ -469,6 +613,8 @@ def create_app(
         card = load_card(agent_id) if use_builtin_agents else load_card(agent_id, agent_root)
         if card is None:
             raise HTTPException(404, "未找到智能体")
+        if card.version_metadata:
+            raise HTTPException(409, "策略版本是实验依据，请保留历史版本")
         user_path = agent_root / f"{agent_id}.json"
         if not user_path.is_file():
             raise HTTPException(403, "不能删除内置智能体")
@@ -513,9 +659,7 @@ def create_app(
         cached = analysis_cache.get(cache_key)
         if cached is not None and cached[0] == stamp:
             return cached[1]
-        summary_payload = (
-            read_result_analysis_summary(path) if detail == "summary" else None
-        )
+        summary_payload = read_result_analysis_summary(path) if detail == "summary" else None
         if summary_payload is not None:
             document = summary_payload.get("document") or {}
             analysis = copy.deepcopy(summary_payload["analysis"])
@@ -545,8 +689,7 @@ def create_app(
 
             analysis = build_result_analysis(document, evaluation_bars=evaluation_bars)
         reveal_available = bool(
-            (document.get("config") or {}).get("mask_entities")
-            and (data_root / "daily.parquet").is_file()
+            (document.get("config") or {}).get("mask_entities") and (data_root / "daily.parquet").is_file()
         )
         if reveal_entities:
             _require_loopback(request)
@@ -571,6 +714,25 @@ def create_app(
         while len(analysis_cache) > analysis_cache_max_entries:
             analysis_cache.pop(next(iter(analysis_cache)))
         return analysis
+
+    @app.get("/api/results/{filename}/share")
+    def share_result_summary(filename: str):
+        import uuid
+
+        from fastapi.responses import FileResponse
+
+        from traderharness.result_share import export_share_package
+
+        if Path(filename).name != filename or not filename.endswith("_result.json"):
+            raise HTTPException(400, "结果文件名无效")
+        path = result_root / filename
+        if not path.is_file():
+            raise HTTPException(404, "未找到回测结果")
+        try:
+            bundle = export_share_package(path, result_root.parent / "shares" / uuid.uuid4().hex)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return FileResponse(bundle["archive"], media_type="application/zip", filename="traderharness-result.zip")
 
     @app.get("/api/results/{filename:path}")
     def get_result(filename: str) -> dict[str, Any]:
@@ -609,47 +771,117 @@ def create_app(
 
     @app.post("/api/demo", status_code=202)
     def start_demo() -> dict[str, Any]:
-        return run_manager.start(
-            RunRequest(
-                agents=["momentum-dragon"],
-                start_date="2024-03-14",
-                end_date="2024-03-14",
-                initial_cash=1_000_000,
-                mask_dates=True,
-                mask_entities=True,
-                entity_mask_seed=42,
-                replay=True,
-            )
-        )
+        from traderharness.demo.fixed_rule import demo_request_values
+
+        return run_manager.start(RunRequest(**demo_request_values()))
 
     @app.get("/api/runs")
     def list_runs() -> list[dict[str, Any]]:
-        return run_manager.list()
+        runs = list(run_manager.list())
+        if codex_manager is not None:
+            known = {str(item.get("id")) for item in runs}
+            runs.extend(item for item in codex_manager.list_web_runs() if str(item.get("id")) not in known)
+        return sorted(runs, key=lambda item: str(item.get("created_at") or ""), reverse=True)
 
     @app.get("/api/runs/{run_id}")
     def get_run(run_id: str) -> dict[str, Any]:
         state = run_manager.get(run_id)
+        if state is None and codex_manager is not None:
+            state = codex_manager.get_web_run(run_id)
         if state is None:
             raise HTTPException(404, "未找到回测运行")
         return state
 
+    @app.get("/api/runs/{run_id}/activity")
+    def get_run_activity(run_id: str, before: int | None = None, agent_id: str | None = None, limit: int = 40):
+        state = codex_manager.get_web_run(run_id) if codex_manager is not None else None
+        if state is None:
+            raise HTTPException(404, "此运行的历史研究记录不可用")
+        if agent_id is not None and agent_id not in state.get('agents', []):
+            raise HTTPException(404, "此运行没有该策略账户")
+        return codex_manager.web_activity(run_id, before=before, agent_id=agent_id, limit=limit)
+
     @app.delete("/api/runs/{run_id}", status_code=202)
     def cancel_run(run_id: str) -> dict[str, str]:
-        if not run_manager.cancel(run_id):
+        cancelled = run_manager.cancel(run_id)
+        if not cancelled and codex_manager is not None:
+            cancelled = codex_manager.cancel_web_run(run_id)
+        if not cancelled:
             raise HTTPException(404, "未找到回测运行，或该运行已经结束")
         return {"id": run_id, "status": "cancelling"}
 
     @app.websocket("/api/runs/{run_id}/events")
     async def run_events(websocket: WebSocket, run_id: str) -> None:
-        if run_manager.get(run_id) is None:
+        standard_state = run_manager.get(run_id)
+        codex_state = codex_manager.get_web_run(run_id) if codex_manager is not None else None
+        if standard_state is None and codex_state is None:
             await websocket.close(code=4404, reason="Run not found")
             return
         await websocket.accept()
         try:
-            async for event in run_manager.events(run_id):
+            source = run_manager.events(run_id) if standard_state is not None else codex_manager.web_events(run_id)
+            async for event in source:
                 await websocket.send_json(event)
         except WebSocketDisconnect:
             return
+
+    @app.post("/api/paper/accounts", status_code=201)
+    def create_paper_account(request: PaperAccountRequest):
+        try:
+            if request.execution_mode == "background":
+                if codex_manager is None or not hasattr(codex_manager, "executor"):
+                    raise ValueError("请通过 TraderHarness Skill 启动 Codex 工作台，再使用后台执行。")
+                codex_manager.executor.validate_models({request.agent_id: {
+                    "model": request.codex_model, "reasoning_effort": request.codex_reasoning_effort}})
+            return paper_accounts.create(**request.model_dump())
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.get("/api/paper/accounts")
+    def list_paper_accounts():
+        return paper_accounts.list()
+
+    def paper_account_operation(account_id, method):
+        try:
+            if method in {"pause", "resume"} and codex_manager is not None and hasattr(codex_manager, "executor"):
+                operation = "pause_paper" if method == "pause" else "start_paper"
+                return getattr(codex_manager.executor, operation)(account_id)
+            return getattr(paper_accounts, method)(account_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "未找到模拟账户") from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.get("/api/paper/accounts/{account_id}")
+    def get_paper_account(account_id: str):
+        return paper_account_operation(account_id, "get")
+
+    @app.post("/api/paper/accounts/{account_id}/pause", status_code=202)
+    def pause_paper_account(account_id: str):
+        return paper_account_operation(account_id, "pause")
+
+    @app.get("/api/paper/accounts/{account_id}/analysis")
+    def paper_account_analysis(account_id: str, date: str | None = None, offset: int = 0,
+                               limit: int = 200, revision: int | None = None):
+        try:
+            return paper_accounts.analysis(account_id, date=date, offset=offset, limit=limit, revision=revision)
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.get("/api/paper/accounts/{account_id}/review")
+    def paper_account_review(
+        account_id: str, section: str = "trades", offset: int = 0, limit: int = 20, revision: int | None = None
+    ):
+        try:
+            return paper_accounts.review(account_id, section=section, offset=offset, limit=limit, revision=revision)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "未找到模拟账户") from exc
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.post("/api/paper/accounts/{account_id}/resume", status_code=202)
+    def resume_paper_account(account_id: str):
+        return paper_account_operation(account_id, "resume")
 
     @app.post("/api/paper/sessions", status_code=202)
     def start_paper_session(request: PaperSessionRequest) -> dict[str, Any]:
@@ -699,6 +931,9 @@ def create_app(
 
     static_root = Path(__file__).resolve().parents[1] / "ui" / "static"
     if (static_root / "index.html").is_file():
+        # Windows registry entries can misclassify WOFF as text/plain.
+        mimetypes.add_type("font/woff2", ".woff2")
+        mimetypes.add_type("font/woff", ".woff")
         assets_root = static_root / "assets"
         if assets_root.is_dir():
             app.mount("/assets", StaticFiles(directory=assets_root), name="web-assets")

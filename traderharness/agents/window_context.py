@@ -19,12 +19,8 @@ def active_focus_codes(ctx: ToolContext) -> list[str]:
     condition_codes: set[str] = set()
     bus = ctx._bus
     if bus is not None and hasattr(bus, "list_conditional_orders"):
-        condition_codes = {
-            order["stock_code"] for order in bus.list_conditional_orders(status="active")
-        }
-    return sorted(
-        set(ctx.portfolio.positions.keys()) | set(watchlist.keys()) | condition_codes
-    )
+        condition_codes = {order["stock_code"] for order in bus.list_conditional_orders(status="active")}
+    return sorted(set(ctx.portfolio.positions.keys()) | set(watchlist.keys()) | condition_codes)
 
 
 def previous_close_prices(ctx: ToolContext) -> dict[str, Decimal]:
@@ -44,7 +40,7 @@ def previous_close_prices(ctx: ToolContext) -> dict[str, Decimal]:
 def refresh_trading_window(
     ctx: ToolContext,
     *,
-    window: Literal["open", "close"],
+    window: Literal["open", "close", "open_1", "open_2", "close_1", "close_2"],
 ) -> None:
     """Rebuild window_minutes and execution_price for the given window.
 
@@ -53,19 +49,46 @@ def refresh_trading_window(
     """
     bus = ctx._bus
     codes = active_focus_codes(ctx)
+    phase_context = getattr(ctx, "phase_input_policy", "recorded_messages_v1") == "phase_visible_context_v2"
+    if phase_context:
+        from traderharness.agents.phase_market_context import (
+            exact_phase_window,
+            phase_execution_price,
+            phase_market_scope_codes,
+            record_revealed_phase,
+            slice_revealed_phase_bars,
+        )
+
+        codes = phase_market_scope_codes(ctx)
+        window = exact_phase_window(ctx, window)
     window_minutes: dict = {}
     prices: dict[str, Decimal] = {}
     if bus is not None:
         for code in codes:
             bars = bus.get_5min_bars(code, ctx.current_date)
             if bars is not None and not bars.empty:
+                if phase_context:
+                    bars = slice_revealed_phase_bars(ctx, bars, window)
+                elif getattr(ctx, "tool_contract_version", None) in {
+                    "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13"
+                }:
+                    cutoff = {"open_1": 590, "open_2": 600, "open": 600, "close_1": 890, "close_2": 900, "close": 900}[
+                        window
+                    ]
+                    minutes = bars["datetime"].dt.hour * 60 + bars["datetime"].dt.minute
+                    bars = bars[minutes <= cutoff]
                 window_minutes[code] = bars
-            price = bus.get_execution_price(code, window)
+            if phase_context:
+                price = phase_execution_price(bars, window)
+            else:
+                price = bus.get_execution_price(code, window)
             if price is not None:
                 prices[code] = price
     ctx.window_minutes = window_minutes
     ctx.execution_price = prices
-    if window == "close":
+    if phase_context:
+        record_revealed_phase(ctx, window, window_minutes)
+    if window.startswith("close"):
         ctx.close_prices = dict(prices)
 
 

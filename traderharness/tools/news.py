@@ -6,6 +6,7 @@ from datetime import timedelta
 
 import pandas as pd
 
+from traderharness.data.announcement_visibility import announcement_visible_mask, normalize_announcement_visibility
 from traderharness.data.stock_registry_loader import get_stock_name
 from traderharness.tools.contracts import is_current_contract
 from traderharness.tools.registry import ToolContext, ToolDefinition
@@ -20,6 +21,13 @@ def _clean_text(value) -> str:
     return "" if value is None or pd.isna(value) else str(value)
 
 
+def _before_visible_cutoff(times: pd.Series, ctx: ToolContext) -> pd.Series:
+    live_cutoff = ctx.tool_call_cache.get("_market_as_of")
+    if live_cutoff is not None:
+        return times <= pd.Timestamp(live_cutoff)
+    return times.dt.date < ctx.current_date
+
+
 def _text_contains(frame: pd.DataFrame, term: str) -> pd.Series:
     matched = pd.Series(False, index=frame.index)
     for column in ("title", "content", "tags", "stock_list"):
@@ -31,6 +39,23 @@ def _text_contains(frame: pd.DataFrame, term: str) -> pd.Series:
 def _remember_visible_evidence_ids(ctx: ToolContext, items: list[dict]) -> None:
     visible = ctx.tool_call_cache.setdefault("_visible_text_evidence_ids", set())
     visible.update(str(item["evidence_id"]) for item in items if str(item.get("evidence_id", "")).strip())
+
+
+def _live_text_unavailable(frame, column, start, ctx):
+    """A stale live cache is not evidence of zero publications. Replay unchanged."""
+    if ctx.tool_call_cache.get('_market_as_of') is None:
+        return None
+    times = pd.to_datetime(frame[column], errors='coerce') if column in frame else pd.Series(dtype='datetime64[ns]')
+    visible = times[times <= pd.Timestamp(ctx.tool_call_cache['_market_as_of'])]
+    latest = visible.max() if not visible.empty else pd.NaT
+    if pd.isna(latest) or latest.date() < start:
+        return {'success': False, 'error': '本地文本数据未覆盖查询区间，无法确认是否有相关新闻或公告。',
+                'error_code': 'paper_text_data_unavailable', 'retryable': False,
+                'data_quality': {'status': 'unavailable', 'latest': None if pd.isna(latest) else str(latest.date()),
+                                 'detail': '需补全数据源；不要将数据缺失表述为没有催化或没有公告。'},
+                'correction': {'instruction': ('记录 data_unavailable，区分证据不足与市场没有机会；'
+                                               '不要重复查询旧缓存。')}}
+    return None
 
 
 async def handle_get_announcement_evidence(params: dict, ctx: ToolContext) -> dict:
@@ -47,14 +72,18 @@ async def handle_get_announcement_evidence(params: dict, ctx: ToolContext) -> di
     announcements = ctx.tool_call_cache.get("_announcements_data")
     if announcements is None:
         return {"error": "公告数据未加载"}
+    announcements = normalize_announcement_visibility(announcements)
 
-    cutoff = ctx.current_date
     start = ctx.current_date - timedelta(days=days)
+
+    unavailable = _live_text_unavailable(announcements, 'announcement_time', start, ctx)
+    if unavailable:
+        return {**unavailable, 'stock_code': code}
 
     filtered = announcements[
         (announcements["stock_code"] == code)
         & (announcements["announcement_time"].dt.date >= start)
-        & (announcements["announcement_time"].dt.date < cutoff)
+        & announcement_visible_mask(announcements, ctx)
     ]
 
     if filtered.empty:
@@ -122,10 +151,15 @@ async def handle_get_narrative_news(params: dict, ctx: ToolContext) -> dict:
     if news_data is None:
         return {"error": "快讯数据未加载"}
 
-    cutoff = ctx.current_date
     start = ctx.current_date - timedelta(days=days)
 
-    filtered = news_data[(news_data["display_time"].dt.date >= start) & (news_data["display_time"].dt.date < cutoff)]
+    unavailable = _live_text_unavailable(news_data, 'display_time', start, ctx)
+    if unavailable:
+        return unavailable
+
+    filtered = news_data[
+        (news_data["display_time"].dt.date >= start) & _before_visible_cutoff(news_data["display_time"], ctx)
+    ]
 
     # The source stock_list commonly contains names rather than codes. Search
     # both so an Agent can link a masked code back to the point-in-time text.
@@ -210,12 +244,12 @@ async def handle_get_announcements(params: dict, ctx: ToolContext) -> dict:
     announcements = ctx.tool_call_cache.get("_announcements_data")
     if announcements is None:
         return {"error": "公告数据未加载"}
-    cutoff = ctx.current_date
+    announcements = normalize_announcement_visibility(announcements)
     start = ctx.current_date - timedelta(days=days)
     filtered = announcements[
         (announcements["stock_code"] == code)
         & (announcements["announcement_time"].dt.date >= start)
-        & (announcements["announcement_time"].dt.date < cutoff)
+        & announcement_visible_mask(announcements, ctx)
     ]
     if filtered.empty:
         return {
@@ -246,9 +280,10 @@ async def handle_get_news(params: dict, ctx: ToolContext) -> dict:
     news_data = ctx.tool_call_cache.get("_news_data")
     if news_data is None:
         return {"error": "快讯数据未加载"}
-    cutoff = ctx.current_date
     start = ctx.current_date - timedelta(days=days)
-    filtered = news_data[(news_data["display_time"].dt.date >= start) & (news_data["display_time"].dt.date < cutoff)]
+    filtered = news_data[
+        (news_data["display_time"].dt.date >= start) & _before_visible_cutoff(news_data["display_time"], ctx)
+    ]
     current_contract = is_current_contract(getattr(ctx, "tool_contract_version", None))
     if stock_code:
         if current_contract:

@@ -1,5 +1,5 @@
 import { BrainCircuit, Search, Wrench } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { formatDate, phaseLabel, toolLabel, windowLabel } from "../locale";
 import type { AnalysisDay, AnalyzedAgent, DecisionEvidence, ToolEvidence } from "../types";
 import { ExpandableText, StructuredPayload } from "./StructuredPayload";
@@ -29,9 +29,27 @@ function DaySummary({ day }: { day: AnalysisDay }) {
   );
 }
 
-function DecisionCard({ decision, index }: { decision: DecisionEvidence; index: number }) {
+function DecisionCard({
+  decision,
+  index,
+  resultFile,
+  agentId,
+}: {
+  decision: DecisionEvidence;
+  index: number;
+  resultFile: string;
+  agentId: string;
+}) {
+  const evidenceId = `decision-${agentId}-${index}`;
   return (
-    <article className="evidence-card decision-evidence">
+    <article
+      className="evidence-card decision-evidence"
+      data-codex-kind="decision"
+      data-codex-id={evidenceId}
+      data-codex-label={`${formatDate(decision.date)} ${phaseLabel(decision.phase)} 决策`}
+      data-codex-identifiers={JSON.stringify({ result_file: resultFile, agent_id: agentId, decision_index: index, date: decision.date, phase: decision.phase })}
+      data-codex-payload={JSON.stringify({ content: decision.content.slice(0, 1_500), reasoning: decision.reasoning.slice(0, 1_500), step: decision.step, sub_window: decision.sub_window })}
+    >
       <div className="evidence-icon"><BrainCircuit size={15} /></div>
       <div className="evidence-body">
         <header>
@@ -62,9 +80,17 @@ function DecisionCard({ decision, index }: { decision: DecisionEvidence; index: 
   );
 }
 
-function ToolCard({ tool }: { tool: ToolEvidence }) {
+function ToolCard({ tool, index, resultFile, agentId }: { tool: ToolEvidence; index: number; resultFile: string; agentId: string }) {
+  const evidenceId = `tool-${agentId}-${index}`;
   return (
-    <article className="evidence-card tool-evidence">
+    <article
+      className="evidence-card tool-evidence"
+      data-codex-kind="tool"
+      data-codex-id={evidenceId}
+      data-codex-label={`${formatDate(tool.date)} ${toolLabel(tool.name)} 工具证据`}
+      data-codex-identifiers={JSON.stringify({ result_file: resultFile, agent_id: agentId, tool_index: index, date: tool.date, tool_name: tool.name })}
+      data-codex-payload={JSON.stringify({ name: tool.name, step: tool.step, phase: tool.phase, sub_window: tool.sub_window })}
+    >
       <div className="evidence-icon"><Wrench size={14} /></div>
       <div className="evidence-body">
         <header>
@@ -84,16 +110,17 @@ function ToolCard({ tool }: { tool: ToolEvidence }) {
   );
 }
 
-export function DecisionTimeline({ agent }: { agent: AnalyzedAgent }) {
+export function DecisionTimeline({ agent, resultFile, agentId, selectedDate, onDateSelect }: { agent: AnalyzedAgent; resultFile: string; agentId: string; selectedDate?:string;onDateSelect?:(date:string)=>void }) {
   const [date, setDate] = useState(agent.days.at(-1)?.date ?? "");
+  useEffect(()=>{if(selectedDate && agent.days.some(day=>day.date===selectedDate))setDate(selectedDate);},[selectedDate,agent.days]);
   const [query, setQuery] = useState("");
   const [phase, setPhase] = useState("all");
-  const current = agent.days.find((day) => day.date === date) ?? agent.days[0];
+  const current = selectedDate ? agent.days.find(day=>day.date===selectedDate) : agent.days.find((day) => day.date === date) ?? agent.days[0];
   const phases = useMemo(
     () => [...new Set(agent.decisions.map((decision) => decision.phase).filter(Boolean))],
     [agent.decisions],
   );
-  if (!current) return <div className="empty-state">本次回测没有记录决策轨迹。</div>;
+  if (!current) return <div className="empty-state">{selectedDate?`${formatDate(selectedDate)} 没有保存决策轨迹，可选择其他日期或清除日期定位。`:'本次回测没有记录决策轨迹。'}</div>;
 
   const decisions = current.decision_indices
     .map((index) => ({ item: agent.decisions[index], index }))
@@ -104,15 +131,15 @@ export function DecisionTimeline({ agent }: { agent: AnalyzedAgent }) {
     });
   const normalizedQuery = query.trim().toLowerCase();
   const tools = current.tool_indices
-    .map((index) => agent.tools[index])
-    .filter((tool) => !normalizedQuery || `${tool.name} ${searchPreview(tool.args)} ${searchPreview(tool.result)}`.toLowerCase().includes(normalizedQuery));
+    .map((index) => ({ item: agent.tools[index], index }))
+    .filter(({ item }) => (phase==='all'||item.phase===phase) && (!normalizedQuery || `${item.name} ${searchPreview(item.args)} ${searchPreview(item.result)}`.toLowerCase().includes(normalizedQuery)));
 
   return (
     <div className="decision-workbench">
       <aside className="day-rail">
         <span className="rail-label">交易日期</span>
         {agent.days.map((day) => (
-          <button key={day.date} className={day.date === current.date ? "active" : ""} onClick={() => setDate(day.date)}>
+          <button key={day.date} className={day.date === current.date ? "active" : ""} onClick={() => {setDate(day.date);onDateSelect?.(day.date);}}>
             <strong>{formatDate(day.date)}</strong>
             <small>{day.decision_indices.length} 条决策 · {day.trades.length} 笔成交</small>
           </button>
@@ -144,8 +171,8 @@ export function DecisionTimeline({ agent }: { agent: AnalyzedAgent }) {
           </details>
         ) : null}
         <div className="evidence-stream">
-          {decisions.map(({ item, index }) => <DecisionCard key={`decision-${index}`} decision={item} index={index} />)}
-          {tools.map((tool, index) => <ToolCard key={`tool-${tool.step}-${index}`} tool={tool} />)}
+          {decisions.map(({ item, index }) => <DecisionCard key={`decision-${index}`} decision={item} index={index} resultFile={resultFile} agentId={agentId} />)}
+          {tools.map(({ item, index }) => <ToolCard key={`tool-${item.step}-${index}`} tool={item} index={index} resultFile={resultFile} agentId={agentId} />)}
           {!decisions.length && !tools.length ? <div className="empty-state">没有符合当前筛选条件的证据。</div> : null}
         </div>
       </div>

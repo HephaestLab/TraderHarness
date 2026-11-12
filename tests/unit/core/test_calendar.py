@@ -8,6 +8,21 @@ from traderharness.core.calendar import TradingCalendar
 class TestTradingCalendar:
     """Chinese A-share trading calendar with holidays."""
 
+    def test_historical_2021_2022_official_calendar(self):
+        cal = TradingCalendar(strict=True)
+        for year, sessions in ((2021, 243), (2022, 242)):
+            assert len(cal.get_trading_days(date(year, 1, 1), date(year, 12, 31))) == sessions
+        for day in (date(2021, 2, 11), date(2021, 9, 20), date(2022, 1, 31), date(2022, 4, 4)):
+            assert not cal.is_trading_day(day)
+        assert cal.next_trading_day(date(2021, 9, 17)) == date(2021, 9, 22)
+        assert cal.next_trading_day(date(2022, 9, 30)) == date(2022, 10, 10)
+
+    def test_2025_dragon_boat_closure(self):
+        cal = TradingCalendar(strict=True)
+        assert cal.is_trading_day(date(2025, 5, 30))
+        assert not cal.is_trading_day(date(2025, 6, 2))
+        assert cal.next_trading_day(date(2025, 5, 30)) == date(2025, 6, 3)
+
     def test_weekdays_are_trading_days(self):
         cal = TradingCalendar()
         # 2024-03-04 is Monday

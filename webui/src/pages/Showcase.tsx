@@ -118,8 +118,8 @@ export function Showcase() {
     <section className="showcase-page">
       <PageHeader
         eyebrow="One-click audited experience"
-        title="Masked vs Unmasked"
-        description="The same LLM trading agent, market data and execution engine—evaluated with and without visible calendar dates and company identities."
+        title="遮罩对照"
+        description="在相同条件下，比较隐藏与公开日期、公司身份时的策略表现。"
         actions={
           <a className="button secondary" href="https://github.com/HephaestLab/TraderHarness" target="_blank" rel="noreferrer">
             Inspect the code <ExternalLink size={15} />
@@ -135,12 +135,12 @@ export function Showcase() {
             <div><strong>Recorded experiment — not a live backtest</strong><span>{data.summary}</span></div>
             <span className={`status-chip ${data.status === "complete" ? "audit-pass" : ""}`}>{data.status}</span>
           </div>
-          <div className="showcase-meta" aria-label="Experiment metadata">
+          <details className="progressive-panel showcase-method"><summary>实验条件与版本<span>模型、区间、重复次数</span></summary><div className="showcase-meta" aria-label="Experiment metadata">
             <span><small>Model</small>{data.model}</span>
             <span><small>Window</small>{data.window.start} → {data.window.end}</span>
             <span><small>Paired repetitions</small>{data.repetitions}</span>
             <span><small>Commit</small>{data.commit?.slice(0, 8) ?? "pending"}</span>
-          </div>
+          </div></details>
           <EquityPreview data={data} />
           <div className="showcase-tabs" role="tablist" aria-label="Experiment condition">
             {(["masked", "unmasked"] as ConditionName[]).map((name) => (
@@ -157,10 +157,9 @@ export function Showcase() {
             ))}
           </div>
           {activeCondition ? <ConditionPanel condition={activeCondition} /> : null}
-          <article className="panel showcase-limitations">
-            <span className="eyebrow">Interpretation boundary</span>
+          <details className="progressive-panel showcase-limitations"><summary>结论的适用范围</summary>
             <ul>{data.limitations.map((item) => <li key={item}>{item}</li>)}</ul>
-          </article>
+          </details>
         </>
       ) : null}
     </section>
